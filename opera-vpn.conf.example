@@ -6,3 +6,10 @@ SERVER=
 AUTO_SWITCH=1
 # 1 = oturum açılınca VPN'i de başlat
 START_VPN_AT_LOGIN=0
+# 1 = Opera'ya bağlantıyı Tor üzerinden geçir: Opera gerçek IP'ni görmez (yavaşlatır)
+USE_TOR=0
+TOR_PROXY=socks5h://127.0.0.1:9050
+# 1 = Opera'ya bağlanırken sahte alan adı göster: internet sağlayıcın
+#     "sec-tunnel.com" (Opera VPN) yerine bu adı görür
+HIDE_SNI=1
+FAKE_SNI=www.wikipedia.org

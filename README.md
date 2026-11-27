@@ -16,6 +16,9 @@ programlar da bu VPN'i kullanabilir. Üst çubuktaki simgeden VPN açılıp kapa
 - Sunucu listesi: ping süreleriyle, birini seçip sabitleme ya da "otomatik (en hızlı)"
 - Bağlantı bozulur ya da yavaşlarsa çalışan başka bir sunucuya **otomatik geçiş**
 - İsteğe bağlı: oturum açılınca VPN'i de başlatma
+- **Gizlilik:** Opera'dan gerçek IP'yi gizleme (Tor), internet sağlayıcısından
+  "Opera VPN kullanıyor" bilgisini gizleme (sahte alan adı), Firefox'ta saat dilimi
+  ve konum gizleme
 - Log tutmaz, gidilen siteler diske yazılmaz
 
 ## Desteklenen sistemler
@@ -67,6 +70,10 @@ COUNTRY=EU              # EU, AM veya AS
 SERVER=                 # boş = otomatik, IP = o sunucuya sabitle
 AUTO_SWITCH=1           # bozulunca otomatik sunucu değiştir
 START_VPN_AT_LOGIN=0    # oturum açılınca VPN'i başlat
+USE_TOR=0               # Opera'ya bağlantıyı Tor üzerinden geçir
+TOR_PROXY=socks5h://127.0.0.1:9050
+HIDE_SNI=1              # Opera'ya bağlanırken sahte alan adı göster
+FAKE_SNI=www.wikipedia.org
 ```
 
 ## Programları VPN'e bağlama
@@ -83,14 +90,84 @@ Araç çubuğundaki FoxyProxy düğmesinden bu proxy'yi seçerek açın, **Disab
 
 VPN açıkken kontrol için: `curl -x http://127.0.0.1:18080 https://ifconfig.me`
 
-## Gizlilik notları
+## Gizlilik
 
-- **Opera** gerçek IP'nizi ve hangi sitelere bağlandığınızı görebilir. HTTPS sayesinde
-  sayfa içeriklerini göremez.
-- **İnternet sağlayıcınız** yalnızca Opera'ya bağlandığınızı görür.
-- **Ziyaret ettiğiniz siteler** Opera'nın IP'sini görür. Ama hesabınıza giriş yaparsanız sizi
-  yine tanır.
-- Bazı siteler Opera VPN IP'lerini engeller ya da doğrulama ister.
+### Kim neyi görür?
+
+| Kim | Normal | Tor açıkken |
+|---|---|---|
+| **Opera** | Gerçek IP'niz ve bağlandığınız siteler (içerik değil, HTTPS) | Yalnızca Tor çıkışı ve bağlandığınız siteler. **Gerçek IP'nizi görmez.** |
+| **İnternet sağlayıcınız** | Opera'nın IP'sine bağlandığınız. Alan adı olarak sahte ad (`www.wikipedia.org`) görünür. | Yalnızca Tor'a bağlandığınız |
+| **Ziyaret ettiğiniz siteler** | Opera'nın IP'si | Opera'nın IP'si |
+
+Hesabınıza giriş yaptığınız siteler sizi her durumda tanır. Bazı siteler Opera VPN IP'lerini
+engeller ya da doğrulama ister.
+
+### Menüdeki gizlilik seçenekleri
+
+- **Opera'dan IP'mi gizle (Tor · yavaş):** Opera'ya giden bağlantı Tor üzerinden geçer.
+  `tor` paketi gerekir (`kur.sh` kurar). Opera'nın giriş sunucusunun adresi de Tor
+  üzerinden bulunur. Böylece Tor dışına hiçbir bağlantı çıkmaz, DNS sorgusu da sızmaz.
+  Tor açıkken sunucu seçilemez, çünkü Opera Tor'dan gelen bağlantıya kendi sunucusunu atar.
+  Belirli bir sunucuya sabitlemek 502 hatası verir.
+- **Bağlantıyı gizle (sahte alan adı):** Opera'ya bağlanırken şifreli bağlantının başında
+  görünen ad `sec-tunnel.com` yerine `FAKE_SNI` olur. Hıza etkisi yoktur. IP adresi yine
+  Opera'nındır, dikkatli bir inceleme yine anlayabilir.
+
+Simge sunucu hızlarını ölçerken de bu seçeneklere uyar: Tor açıkken ölçüm Tor üzerinden,
+sahte ad açıkken sahte adla yapılır. Ad çözümlemesi internet sağlayıcısının DNS'ine değil,
+şifreli DNS'e (ya da Tor'a) sorulur.
+
+### Firefox: saat dilimi ve konum gizleme
+
+VPN açıkken IP Avrupa'yı gösterse bile JavaScript gerçek saat diliminizi (ör.
+`Europe/Istanbul`) siteye söyler. Bu hem nereden bağlandığınızı hem VPN kullandığınızı
+ele verir.
+
+```bash
+python3 firefox-gizlilik.py            # uygula (önce ayarlar yedeklenir), Firefox'u yeniden başlatın
+python3 firefox-gizlilik.py --durum    # hangi profillerde uygulandı
+python3 firefox-gizlilik.py --geri-al  # eski haline döndür (Firefox kapalıyken)
+```
+
+Uygulanınca sitelere saat dilimi UTC, dil İngilizce (ABD) görünür. Konum API'si ve gerçek
+IP'yi sızdırabilen WebRTC kapanır, yalnızca HTTPS açılır.
+
+Firefox tarih ve sayı biçimini (JavaScript `Intl` locale) sistemin bölge ayarından alır.
+Bu hiçbir Firefox ayarıyla değiştirilemez. Sistem bölgesi nadir bir değerse (ör.
+Ubuntu kurulumunda seçilen `en_BW`, Botsvana), siteler bunu görür ve sizi ayırt edebilir.
+Bu yüzden betik, `~/.local/share/applications` altına Firefox'u bölgesel biçimleri
+`en_US` olacak şekilde başlatan kişisel bir başlatıcı da koyar. Sistem dosyalarına
+dokunulmaz, arayüz dili değişmez. Etkili olması için Firefox'u tamamen kapatıp
+dock ya da menüden açın. Bedeli: sitelerde saatler UTC
+görünebilir, siteler İngilizce açılabilir. Snap, deb ve yeni Firefox kurulumlarındaki tüm
+profillere uygulanır.
+
+### Güvenlik kontrolü
+
+Menüdeki **Güvenliğimi kontrol et**, test sayfasını varsayılan tarayıcıda ve Firefox'ta açar.
+Her tarayıcının sitelere gösterdiklerini toplar: IP, ülke, WebRTC sızıntısı, saat dilimi,
+bölge biçimi, dil, ekran, konum. Bunları VPN tarafının durumuyla (çıkış IP'si, Tor sızıntısı,
+sahte alan adı) birlikte ✅/⚠️/❌ işaretli bir raporda gösterir. Rapor yalnızca Firefox'ta açılır.
+Test sayfası yalnızca bu bilgisayara açık geçici bir sunucudan verilir ve sonuçlar hiçbir yere
+gönderilmez.
+
+**Otomatik kontrol (güncellemelere karşı):** Simge açılıştan 3 dakika sonra ve her 24 saatte
+bir sessiz kontrol yapar. Görünmez bir Firefox'u aynı ayarlarla çalıştırıp korumaların hâlâ
+çalıştığını test eder. Firefox güncellemesinden sonra bir ayar etkisiz kaldıysa bildirim
+gönderir. Firefox ayarları silindiyse (yeni profil, yeniden kurulum) bunları kendiliğinden
+yeniden uygular. Son sonuç menüde "Son kontrol" satırında görünür.
+
+```bash
+python3 guvenlik-kontrolu.py           # raporu elle açmak için
+python3 guvenlik-kontrolu.py --sessiz  # otomatik kontrolü elle çalıştırmak için
+```
+
+### Önerilenler
+
+- **Güvenlik duvarı:** `sudo ufw enable`. Özellikle laptopta, ortak Wi-Fi'de önemlidir.
+- **Firefox Multi-Account Containers:** VPN'li gezinmeyi kişisel hesaplarınızdan ayırmak
+  için ayrı bir container kullanın.
 
 ## Dosyalar
 
@@ -101,4 +178,6 @@ VPN açıkken kontrol için: `curl -x http://127.0.0.1:18080 https://ifconfig.me
 | `opera-vpn.conf.example` | Varsayılan ayarlar (kurulumda `opera-vpn.conf` olarak kopyalanır) |
 | `opera-vpn.sh` | opera-proxy'yi başlatır |
 | `opera-vpn-durdur.sh` | opera-proxy'yi durdurur |
+| `guvenlik-kontrolu.py` | Güvenlik raporu ve otomatik (sessiz) kontrol |
+| `firefox-gizlilik.py` | Firefox'a saat dilimi / konum / WebRTC gizlilik ayarlarını uygular, geri alır |
 | `icons/opera-vpn-default.png` | Varsayılan simge. Kendi simgenizi `icons/opera-vpn.png` olarak koyarsanız o kullanılır (kare, saydam zeminli PNG). |

@@ -70,8 +70,9 @@ esac
 desktop="$(printf '%s' "${XDG_CURRENT_DESKTOP:-}" | tr '[:upper:]' '[:lower:]')"
 info "Masaüstü: ${desktop:-bilinmiyor}"
 
+# tor: menüdeki "Opera'dan IP'mi gizle" seçeneği için (kurulunca arka planda çalışır)
 pkgs=(curl ca-certificates tar libnotify-bin python3 python3-gi
-      gir1.2-glib-2.0 gir1.2-gdkpixbuf-2.0 iproute2 procps)
+      gir1.2-glib-2.0 gir1.2-gdkpixbuf-2.0 iproute2 procps tor)
 case "$desktop" in
     *gnome*|*ubuntu*|*unity*) pkgs+=(gnome-shell-extension-appindicator) ;;
     *xfce*)                   pkgs+=(xfce4-statusnotifier-plugin) ;;
@@ -163,7 +164,8 @@ else
 fi
 
 # ------------------------------------------------------------------ 3. ayarlar
-chmod +x "$DIR/opera-vpn.sh" "$DIR/opera-vpn-durdur.sh" "$DIR/opera-vpn-tray.py"
+chmod +x "$DIR/opera-vpn.sh" "$DIR/opera-vpn-durdur.sh" "$DIR/opera-vpn-tray.py" \
+         "$DIR/firefox-gizlilik.py" "$DIR/guvenlik-kontrolu.py"
 if [ -f "$DIR/opera-vpn.conf" ]; then
     info "Mevcut ayarlar korunuyor (opera-vpn.conf)."
 else
@@ -214,5 +216,7 @@ Programları bağlamak için proxy: HTTP 127.0.0.1 port 18080
   JDownloader: Ayarlar → Bağlantı Yöneticisi → Ekle → HTTP 127.0.0.1:18080
                ve "Proxy yok" satırının işaretini kaldırın.
   Firefox:     FoxyProxy eklentisi → HTTP 127.0.0.1:18080
+Firefox'un saat dilimini/konumunu gizlemek için (isteğe bağlı, geri alınabilir):
+  python3 "$DIR/firefox-gizlilik.py"
 Ayrıntılar: README.md
 EOF
