@@ -71,7 +71,9 @@ SERVER=                 # boş = otomatik, IP = o sunucuya sabitle
 AUTO_SWITCH=1           # bozulunca otomatik sunucu değiştir
 START_VPN_AT_LOGIN=0    # oturum açılınca VPN'i başlat
 USE_TOR=0               # Opera'ya bağlantıyı Tor üzerinden geçir
+OWN_TOR=1               # uygulamanın kendi Tor'u (0 = TOR_PROXY'deki hazır Tor)
 TOR_PROXY=socks5h://127.0.0.1:9050
+TOR_BRIDGE=auto         # auto = engelde köprüye geç · always = hep köprü
 HIDE_SNI=1              # Opera'ya bağlanırken sahte alan adı göster
 FAKE_SNI=www.wikipedia.org
 ```
@@ -110,6 +112,14 @@ engeller ya da doğrulama ister.
   üzerinden bulunur. Böylece Tor dışına hiçbir bağlantı çıkmaz, DNS sorgusu da sızmaz.
   Tor açıkken sunucu seçilemez, çünkü Opera Tor'dan gelen bağlantıya kendi sunucusunu atar.
   Belirli bir sunucuya sabitlemek 502 hatası verir.
+- **Tor için hep köprü kullan:** Uygulama kendi Tor'unu çalıştırır (`tor-yonetici.py`,
+  port 9250). Sistem Tor servisine dokunmaz, sudo gerekmez. Varsayılan olarak önce doğrudan
+  bağlanır, Tor engelliyse kendiliğinden köprüye geçer ve bildirim gösterir: önce obfs4,
+  o da olmazsa Snowflake. Bu seçenek açıkken doğrudan hiç denenmez, hep köprü kullanılır.
+  Böylece internet sağlayıcınız Tor kullandığınızı da göremez. Son çalışan yol hatırlanır.
+  Köprüler Tor Browser'ın hazır köprüleridir (`tor-kopruler.json`), Tor bağlandıktan sonra
+  Tor üzerinden güncellenir. `obfs4proxy` ve `snowflake-client` paketleri gerekir
+  (`kur.sh` kurar; Ubuntu 22.04'te Snowflake paketi olmayabilir).
 - **Bağlantıyı gizle (sahte alan adı):** Opera'ya bağlanırken şifreli bağlantının başında
   görünen ad `sec-tunnel.com` yerine `FAKE_SNI` olur. Hıza etkisi yoktur. IP adresi yine
   Opera'nındır, dikkatli bir inceleme yine anlayabilir.
@@ -178,6 +188,8 @@ python3 guvenlik-kontrolu.py --sessiz  # otomatik kontrolü elle çalıştırmak
 | `opera-vpn.conf.example` | Varsayılan ayarlar (kurulumda `opera-vpn.conf` olarak kopyalanır) |
 | `opera-vpn.sh` | opera-proxy'yi başlatır |
 | `opera-vpn-durdur.sh` | opera-proxy'yi durdurur |
+| `tor-yonetici.py` | Uygulamanın kendi Tor'u: başlatma, engelde otomatik köprü (obfs4 / Snowflake) |
+| `tor-kopruler.json` | Tor Browser'ın hazır köprüleri (yedek kopya) |
 | `guvenlik-kontrolu.py` | Güvenlik raporu ve otomatik (sessiz) kontrol |
 | `firefox-gizlilik.py` | Firefox'a saat dilimi / konum / WebRTC gizlilik ayarlarını uygular, geri alır |
 | `icons/opera-vpn-default.png` | Varsayılan simge. Kendi simgenizi `icons/opera-vpn.png` olarak koyarsanız o kullanılır (kare, saydam zeminli PNG). |

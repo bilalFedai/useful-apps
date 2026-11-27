@@ -80,6 +80,13 @@ case "$desktop" in
     *) warn "Bu masaüstünde tepsi simgesi desteği kontrol edilemedi." ;;
 esac
 
+# Tor köprüleri (engel olursa): obfs4proxy her sürümde var; snowflake-client yalnızca
+# depoda varsa (Ubuntu 22.04'te olmayabilir)
+pkgs+=(obfs4proxy)
+if apt-cache show snowflake-client >/dev/null 2>&1; then
+    pkgs+=(snowflake-client)
+fi
+
 missing=()
 for p in "${pkgs[@]}"; do
     dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed" \
@@ -165,7 +172,7 @@ fi
 
 # ------------------------------------------------------------------ 3. ayarlar
 chmod +x "$DIR/opera-vpn.sh" "$DIR/opera-vpn-durdur.sh" "$DIR/opera-vpn-tray.py" \
-         "$DIR/firefox-gizlilik.py" "$DIR/guvenlik-kontrolu.py"
+         "$DIR/firefox-gizlilik.py" "$DIR/guvenlik-kontrolu.py" "$DIR/tor-yonetici.py"
 if [ -f "$DIR/opera-vpn.conf" ]; then
     info "Mevcut ayarlar korunuyor (opera-vpn.conf)."
 else

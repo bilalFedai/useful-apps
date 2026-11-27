@@ -396,6 +396,19 @@ def vpn_checks(conf, real, vpn):
         else:
             rows.append(("Tor", OK, f"açık — opera-proxy'nin {c['yerel']} bağlantısının hepsi Tor'a, "
                                     "Opera gerçek IP'ni görmüyor"))
+        if conf.get("OWN_TOR", "1") == "1":
+            st_path = os.path.join(STATE_DIR, "tor", "durum.json")
+            try:
+                with open(st_path) as f:
+                    mode = json.load(f).get("mode")
+            except (OSError, ValueError):
+                mode = None
+            if mode in ("obfs4", "snowflake"):
+                rows.append(("Tor bağlantı yolu", OK, f"köprü ({mode}) — internet sağlayıcın "
+                                                      "Tor kullandığını göremez"))
+            elif mode == "doğrudan":
+                rows.append(("Tor bağlantı yolu", INFO, "doğrudan — internet sağlayıcın Tor "
+                             "kullandığını görebilir (menüden 'hep köprü kullan' açılabilir)"))
     else:
         rows.append(("Tor", INFO, "kapalı — Opera gerçek IP'ni görüyor (menüden açılabilir)"))
     rows.append(("Sahte alan adı", OK if conf.get("HIDE_SNI", "1") == "1" else INFO,

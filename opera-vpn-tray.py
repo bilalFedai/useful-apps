@@ -11,6 +11,7 @@
   Not: Eklenti, menüsü olmayan simgeyi "hazır" saymıyor ve yerinde "⋯" gösteriyor.
 """
 import os
+import shutil
 import signal
 import socket
 import ssl
@@ -29,6 +30,9 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 BIN = os.path.join(HERE, "opera-proxy")
 STOP_SCRIPT = os.path.join(HERE, "opera-vpn-durdur.sh")
 CHECK_SCRIPT = os.path.join(HERE, "guvenlik-kontrolu.py")
+OWN_TOR_SOCKS = "socks5h://127.0.0.1:9250"     # tor-yonetici.py'nin Tor'u
+TOR_STATUS = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")),
+                          "opera-vpn", "tor", "durum.json")
 CHECK_STATE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")),
                            "opera-vpn", "son-kontrol.json")
 START_SCRIPT = os.path.join(HERE, "opera-vpn.sh")
@@ -44,7 +48,7 @@ FALLBACK_ON, FALLBACK_OFF = "network-vpn-symbolic", "network-vpn-disabled-symbol
 COLOR_ON = (46, 204, 64)     # bağlı: yeşil
 COLOR_OFF = (229, 57, 53)    # bağlı değil: kırmızı
 
-BUSY_TIMEOUT = 100           # sn: "bağlanıyor…" en fazla bu kadar gösterilir (Tor yavaş)
+BUSY_TIMEOUT = 360           # sn: "bağlanıyor…" en fazla bu kadar (Tor + köprü denemeleri)
 HEALTH_INTERVAL = 120        # sn: otomatik değiştirme için bağlantı testi aralığı
 SILENT_CHECK_FIRST = 180     # sn: açılıştan sonra ilk otomatik güvenlik kontrolü
 SILENT_CHECK_EVERY = 24 * 3600   # sn: sonra bu aralıkla tekrarlanır
@@ -64,6 +68,7 @@ ID_SERVER_MENU, ID_SERVER_AUTO, ID_SERVER_SEP, ID_SERVER_REFRESH = 10, 11, 12, 1
 ID_AUTO_SWITCH, ID_LOGIN, ID_SEP3 = 14, 15, 16
 ID_TOR, ID_SNI, ID_SEP4 = 17, 18, 19
 ID_CHECK, ID_LASTCHECK, ID_SEP5 = 20, 21, 22
+ID_BRIDGE = 23
 ID_SERVER_BASE = 100         # 100, 101, … : listedeki sunucular
 
 SNI_XML = """
@@ -176,7 +181,8 @@ def run_detached(cmd):
 
 def load_conf():
     conf = {"COUNTRY": "EU", "SERVER": "", "AUTO_SWITCH": "1", "START_VPN_AT_LOGIN": "0",
-            "USE_TOR": "0", "TOR_PROXY": "socks5h://127.0.0.1:9050",
+            "USE_TOR": "0", "OWN_TOR": "1", "TOR_BRIDGE": "auto",
+            "TOR_PROXY": "socks5h://127.0.0.1:9050",
             "HIDE_SNI": "1", "FAKE_SNI": "www.wikipedia.org"}
     try:
         with open(CONF_FILE) as f:
@@ -222,7 +228,9 @@ class NetOpts:
         self.country = conf.get("COUNTRY", "EU")
         self.real_host = f"{self.country.lower()}0.sec-tunnel.com"
         self.tor = conf.get("USE_TOR") == "1"
-        self.tor_proxy = conf.get("TOR_PROXY", "socks5h://127.0.0.1:9050")
+        self.own_tor = conf.get("OWN_TOR", "1") == "1"
+        self.tor_proxy = (OWN_TOR_SOCKS if self.own_tor
+                          else conf.get("TOR_PROXY", "socks5h://127.0.0.1:9050"))
         hp = self.tor_proxy.split("://", 1)[-1].rsplit("@", 1)[-1]
         host, _, port = hp.rpartition(":")
         self.tor_addr = (host or "127.0.0.1", int(port or 9050))
@@ -235,6 +243,15 @@ class NetOpts:
         if self.sni:
             args += ["-fake-SNI", self.sni]
         return args
+
+
+def tor_available(net):
+    """Tor açılabilir mi? Kendi Tor'umuz için programın kurulu olması yeter."""
+    return bool(shutil.which("tor")) if net.own_tor else tor_reachable(net.tor_addr)
+
+
+def transports_available():
+    return any(shutil.which(b) for b in ("obfs4proxy", "lyrebird", "snowflake-client"))
 
 
 def tor_reachable(addr):
@@ -447,7 +464,8 @@ class Tray:
         net = NetOpts(self.conf)
         threading.Thread(target=lambda: self.api_ips.update(resolve_private(API_HOST, net)),
                          daemon=True).start()
-        self.tor_ok = tor_reachable(NetOpts(self.conf).tor_addr)
+        self.tor_ok = tor_available(NetOpts(self.conf))
+        self.tor_mode, self.tor_mtime = None, 0
 
         try:
             self.pix_on, self.pix_off = load_pixmaps()
@@ -552,7 +570,7 @@ class Tray:
                     net = NetOpts(self.conf)
                     threading.Thread(target=lambda: GLib.idle_add(
                         self.set_ping, ep, server_ping(ep, net)), daemon=True).start()
-        if self.read_check_state():
+        if self.read_check_state() or self.read_tor_status():
             changed = True
         if changed:
             self.update_ui()
@@ -573,6 +591,20 @@ class Tray:
         except (OSError, ValueError):
             return False
         self.check_mtime = mtime
+        return True
+
+    def read_tor_status(self):
+        try:
+            mtime = os.stat(TOR_STATUS).st_mtime
+            if mtime == self.tor_mtime:
+                return False
+            with open(TOR_STATUS) as f:
+                st = json.load(f)
+        except (OSError, ValueError):
+            return False
+        self.tor_mtime = mtime
+        names = {"doğrudan": "doğrudan", "obfs4": "köprü: obfs4", "snowflake": "köprü: Snowflake"}
+        self.tor_mode = names.get(st.get("mode")) if st.get("running") else None
         return True
 
     def silent_check(self):
@@ -637,7 +669,7 @@ class Tray:
     def toggle_connection_opt(self, key):
         """Tor / sahte alan adı: değiştir, VPN açıksa yeni ayarla yeniden bağlan."""
         if key == "USE_TOR" and self.conf.get(key) != "1":
-            self.tor_ok = tor_reachable(NetOpts(self.conf).tor_addr)
+            self.tor_ok = tor_available(NetOpts(self.conf))
             if not self.tor_ok:
                 notify("Tor çalışmıyor. Kurmak için: sudo apt install tor")
                 self.update_ui()
@@ -814,7 +846,7 @@ class Tray:
         ids = [ID_STATUS, ID_SEP1]
         ids += [ID_RECONNECT, ID_STOP] if self.on else [ID_START]
         ids += [ID_SEP2, ID_SERVER_MENU, ID_AUTO_SWITCH, ID_LOGIN,
-                ID_SEP4, ID_TOR, ID_SNI, ID_SEP5, ID_CHECK, ID_LASTCHECK, ID_SEP3, ID_QUIT]
+                ID_SEP4, ID_TOR, ID_BRIDGE, ID_SNI, ID_SEP5, ID_CHECK, ID_LASTCHECK, ID_SEP3, ID_QUIT]
         return ids
 
     def server_menu_ids(self):
@@ -876,11 +908,22 @@ class Tray:
         if item_id == ID_TOR:
             on = self.conf.get("USE_TOR") == "1"
             text = "Opera'dan IP'mi gizle (Tor · yavaş)"
+            if on and self.on and self.tor_mode and self.conf.get("OWN_TOR", "1") == "1":
+                text = f"Opera'dan IP'mi gizle (Tor · {self.tor_mode})"
             if not on and not self.tor_ok:
                 text += "  —  Tor çalışmıyor"
             return {"label": S(text), "toggle-type": S("checkmark"),
                     "toggle-state": I(1 if on else 0),
                     "enabled": B(not self.busy and (on or self.tor_ok))}
+        if item_id == ID_BRIDGE:
+            always = self.conf.get("TOR_BRIDGE") == "always"
+            text = "Tor için hep köprü kullan (Tor kullandığını gizler)"
+            if not transports_available():
+                text += "  —  obfs4proxy kurulu değil"
+            return {"label": S(text), "toggle-type": S("checkmark"),
+                    "toggle-state": I(1 if always else 0),
+                    "enabled": B(not self.busy and (always or transports_available())
+                                 and self.conf.get("OWN_TOR", "1") == "1")}
         if item_id == ID_CHECK:
             return {"label": S("Güvenliğimi kontrol et (rapor Firefox'ta açılır)")}
         if item_id == ID_LASTCHECK:
@@ -947,7 +990,7 @@ class Tray:
 
     def on_about_to_show(self, item_id):
         if item_id == 0:
-            ok = tor_reachable(NetOpts(self.conf).tor_addr)
+            ok = tor_available(NetOpts(self.conf))
             if ok != self.tor_ok:
                 self.tor_ok = ok
                 self.update_ui()
@@ -969,6 +1012,13 @@ class Tray:
             self.toggle_conf("AUTO_SWITCH")
         elif item_id == ID_LOGIN:
             self.toggle_conf("START_VPN_AT_LOGIN")
+        elif item_id == ID_BRIDGE and not self.busy:
+            self.conf["TOR_BRIDGE"] = "auto" if self.conf.get("TOR_BRIDGE") == "always" else "always"
+            save_conf(self.conf)
+            if self.on and self.conf.get("USE_TOR") == "1":
+                self.restart_vpn()
+            else:
+                self.update_ui()
         elif item_id == ID_TOR and not self.busy:
             self.toggle_connection_opt("USE_TOR")
         elif item_id == ID_CHECK:

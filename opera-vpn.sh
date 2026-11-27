@@ -14,7 +14,7 @@ ADDR="127.0.0.1:18080"
 
 # Ayarlar: opera-vpn.conf (yoksa bu varsayılanlar)
 COUNTRY="EU"; SERVER=""
-USE_TOR=0; TOR_PROXY="socks5h://127.0.0.1:9050"
+USE_TOR=0; OWN_TOR=1; TOR_PROXY="socks5h://127.0.0.1:9050"
 HIDE_SNI=1; FAKE_SNI="www.wikipedia.org"
 [ -f "$DIR/opera-vpn.conf" ] && . "$DIR/opera-vpn.conf"
 # "./opera-vpn.sh start <IP>" ile o seferlik belirli bir sunucu seçilebilir
@@ -61,7 +61,13 @@ start() {
     wait_secs=20
     if [ "$USE_TOR" = 1 ]; then
         # Gerçek IP Opera'ya hiç gitmesin: Tor yoksa VPN'siz başlamak yerine dur
-        tor_reachable || { notify "Tor çalışmıyor ($TOR_PROXY). Tor'u başlatın ya da menüden Tor'u kapatın."; exit 1; }
+        if [ "$OWN_TOR" = 1 ]; then
+            # Uygulamanın kendi Tor'u: engel varsa kendiliğinden köprüye (obfs4/Snowflake) geçer
+            TOR_PROXY="$(python3 -I "$DIR/tor-yonetici.py" baslat)" \
+                || { notify "Tor'a bağlanılamadı (köprüler dahil). Menüden Tor'u kapatabilirsin."; exit 1; }
+        else
+            tor_reachable || { notify "Tor çalışmıyor ($TOR_PROXY). Tor'u başlatın ya da menüden Tor'u kapatın."; exit 1; }
+        fi
         # Opera giriş sunucusunun adresini Tor üzerinden bul ve ver: yoksa opera-proxy bunu
         # Tor'u kullanmadan, doğrudan DNS sunucularına (Cloudflare, Google…) sorar
         API_IP="$(python3 -I "$DIR/opera-vpn-tray.py" --tor-resolve-api "$TOR_PROXY")" \
