@@ -228,6 +228,5 @@ __marimo__/
 # Kişisel ayarlar ve çalışma durumu (menü günceller)
 /opera-vpn.conf
 /.tray.pid
-# Lisansı belirsiz indirilmiş görsel ve ondan türetilen simge
-/438-4388423_vpn-icon-sign-hd-png-download.png
+# Kişisel simge (varsa varsayılan simgenin yerine kullanılır)
 /icons/opera-vpn.png
