@@ -221,3 +221,13 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# --- Opera VPN ---
+# Derlenmiş opera-proxy (kaynaktan derlenir; içinde derleyenin ev dizini yolları var)
+/opera-proxy
+# Kişisel ayarlar ve çalışma durumu (menü günceller)
+/opera-vpn.conf
+/.tray.pid
+# Lisansı belirsiz indirilmiş görsel ve ondan türetilen simge
+/438-4388423_vpn-icon-sign-hd-png-download.png
+/icons/opera-vpn.png
