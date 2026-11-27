@@ -18,34 +18,38 @@ programlar da bu VPN'i kullanabilir. Üst çubuktaki simgeden VPN açılıp kapa
 - İsteğe bağlı: oturum açılınca VPN'i de başlatma
 - Log tutmaz, gidilen siteler diske yazılmaz
 
-## Gereksinimler
+## Desteklenen sistemler
 
-- Ubuntu / GNOME ve **AppIndicator** eklentisi (Ubuntu'da varsayılan olarak açık)
-- `python3` ve `python3-gi` (Ubuntu'da kurulu gelir)
-- [Go](https://go.dev/dl/) (opera-proxy'yi derlemek için)
+- **Ubuntu 22.04 ve 24.04** (GNOME), Debian tabanlı türevler
+- Kubuntu / KDE Plasma, Xubuntu / XFCE da desteklenir (kurulum betiği gerekeni kurar)
+- **Opera tarayıcısının kurulu olması gerekmez**
 
 ## Kurulum
 
 ```bash
-git clone <bu-repo> ~/vpn && cd ~/vpn
-
-# opera-proxy'yi bu klasöre derle (kaynak Go modül önbelleğinden gelir)
-GOPROXY=https://proxy.golang.org GOBIN="$PWD" go install github.com/Snawoot/opera-proxy@v1.15.0
-
-# Simgenin oturum açılınca kendiliğinden başlaması için
-mkdir -p ~/.config/autostart
-cat > ~/.config/autostart/opera-vpn-tray.desktop <<EOF
-[Desktop Entry]
-Type=Application
-Name=Opera VPN simgesi
-Exec=python3 -I $PWD/opera-vpn-tray.py --autostart
-X-GNOME-Autostart-enabled=true
-X-GNOME-Autostart-Delay=5
-EOF
-
-# Simgeyi şimdi başlat
-python3 -I ./opera-vpn-tray.py &
+git clone https://github.com/bilalFedai/vpn.git ~/vpn
+cd ~/vpn
+./kur.sh
 ```
+
+`kur.sh` şunları yapar. Tekrar çalıştırmak güvenlidir, ayarlarınız korunur:
+
+1. Eksik sistem paketlerini `apt` ile kurar. Yalnızca gerekirse `sudo` şifresi sorar.
+2. `opera-proxy`'yi derler. Gereken Go sürümü (1.24.1+) sistemde yoksa resmi Go'yu
+   go.dev'den indirir, SHA256 ile doğrular, derledikten sonra siler. Sisteme Go kurulmaz.
+3. Ayar dosyası yoksa varsayılanını oluşturur.
+4. Simgenin oturum açılınca kendiliğinden başlamasını ayarlar ve simgeyi başlatır.
+
+| Komut | Ne yapar |
+|---|---|
+| `./kur.sh` | Kur / güncelle |
+| `./kur.sh --yeniden-derle` | `opera-proxy`'yi sıfırdan derle |
+| `./kur.sh --kaldir` | VPN'i ve simgeyi durdur, otomatik başlatmayı kaldır |
+
+Tepsi eklentisi yeni kurulduysa (çoğunlukla Ubuntu 22.04'te), simgenin görünmesi için
+oturumu kapatıp açın.
+
+**Güncelleme:** `git pull && ./kur.sh`
 
 ## Kullanım
 
@@ -92,7 +96,9 @@ VPN açıkken kontrol için: `curl -x http://127.0.0.1:18080 https://ifconfig.me
 
 | Dosya | Görev |
 |---|---|
+| `kur.sh` | Kurulum / güncelleme / kaldırma |
 | `opera-vpn-tray.py` | Üst çubuk simgesi ve menüsü (ek paket gerektirmez, DBus üzerinden çalışır) |
+| `opera-vpn.conf.example` | Varsayılan ayarlar (kurulumda `opera-vpn.conf` olarak kopyalanır) |
 | `opera-vpn.sh` | opera-proxy'yi başlatır |
 | `opera-vpn-durdur.sh` | opera-proxy'yi durdurur |
 | `icons/opera-vpn-default.png` | Varsayılan simge. Kendi simgenizi `icons/opera-vpn.png` olarak koyarsanız o kullanılır (kare, saydam zeminli PNG). |

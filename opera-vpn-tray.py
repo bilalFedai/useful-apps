@@ -11,6 +11,7 @@
   Not: Eklenti, menüsü olmayan simgeyi "hazır" saymıyor ve yerinde "⋯" gösteriyor.
 """
 import os
+import signal
 import socket
 import ssl
 import subprocess
@@ -762,6 +763,9 @@ class Tray:
         return False
 
     def run(self):
+        # kill (SIGTERM) / Ctrl+C ile düzgün kapan, PID dosyası temizlensin
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: self.loop.quit() or False)
         self.loop.run()
 
 

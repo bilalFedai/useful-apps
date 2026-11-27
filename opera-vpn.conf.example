@@ -1,0 +1,8 @@
+# Opera VPN ayarları (simgenin menüsü bu dosyayı günceller)
+COUNTRY=EU
+# Boş = en hızlıyı opera-proxy seçer; IP = o sunucuya sabitle
+SERVER=
+# 1 = bağlantı bozulur/yavaşlarsa başka sunucuya otomatik geç
+AUTO_SWITCH=1
+# 1 = oturum açılınca VPN'i de başlat
+START_VPN_AT_LOGIN=0
