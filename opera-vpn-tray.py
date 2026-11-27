@@ -29,7 +29,10 @@ START_SCRIPT = os.path.join(HERE, "opera-vpn.sh")
 CONF_FILE = os.path.join(HERE, "opera-vpn.conf")
 PID_FILE = os.path.join(HERE, ".tray.pid")
 PROXY = "http://127.0.0.1:18080"
-ICON_FILE = os.path.join(HERE, "icons", "opera-vpn.png")
+# icons/opera-vpn.png varsa o (kişisel, repoda yok), yoksa repodaki varsayılan simge
+ICON_FILE = next((p for p in (os.path.join(HERE, "icons", "opera-vpn.png"),
+                              os.path.join(HERE, "icons", "opera-vpn-default.png"))
+                  if os.path.exists(p)), "")
 FALLBACK_ON, FALLBACK_OFF = "network-vpn-symbolic", "network-vpn-disabled-symbolic"
 
 COLOR_ON = (46, 204, 64)     # bağlı: yeşil
@@ -266,8 +269,8 @@ def current_endpoint(pid, exclude=()):
 
 
 def load_pixmaps():
-    """icons/opera-vpn.png'den (bağlı=yeşil, bağlı değil=kırmızı) ARGB32 simgeler üretir."""
-    if not os.path.exists(ICON_FILE):
+    """Simge görselinden (bağlı=yeşil, bağlı değil=kırmızı) ARGB32 simgeler üretir."""
+    if not ICON_FILE:
         return [], []
     gi.require_version("GdkPixbuf", "2.0")
     from gi.repository import GdkPixbuf
