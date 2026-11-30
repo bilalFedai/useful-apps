@@ -22,7 +22,16 @@ programlar da bu VPN'i kullanabilir. Üst çubuktaki simgeden VPN açılıp kapa
 
 - Ubuntu / GNOME ve **AppIndicator** eklentisi (Ubuntu'da varsayılan olarak açık)
 - `python3` ve `python3-gi` (Ubuntu'da kurulu gelir)
-- [Go](https://go.dev/dl/) (opera-proxy'yi derlemek için)
+- [Go](https://go.dev/dl/) **1.24.1 veya üstü** (opera-proxy'yi derlemek için). Ubuntu
+  depolarındaki Go genellikle daha eskidir (ör. 22.04'te 1.18) ve derleme
+  `invalid go version '1.24.1'` hatasıyla durur. Sudo gerektirmeden kullanıcı dizinine kurmak için:
+
+  ```bash
+  curl -LO https://go.dev/dl/go1.27.4.linux-amd64.tar.gz   # sha256'yı go.dev/dl ile karşılaştırın
+  mkdir -p ~/.local/opt && tar -C ~/.local/opt -xzf go1.27.4.linux-amd64.tar.gz
+  ```
+
+  Bu durumda aşağıdaki `go install` komutunda `go` yerine `~/.local/opt/go/bin/go` yazın.
 
 ## Kurulum
 
