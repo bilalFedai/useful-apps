@@ -1,0 +1,20 @@
+# Opera VPN ayarları (simgenin menüsü bu dosyayı günceller)
+COUNTRY=EU
+# Boş = en hızlıyı opera-proxy seçer; IP = o sunucuya sabitle
+SERVER=
+# 1 = bağlantı bozulur/yavaşlarsa başka sunucuya otomatik geç
+AUTO_SWITCH=1
+# 1 = oturum açılınca VPN'i de başlat
+START_VPN_AT_LOGIN=0
+# 1 = Opera'ya bağlantıyı Tor üzerinden geçir: Opera gerçek IP'ni görmez (yavaşlatır)
+USE_TOR=0
+# 1 = uygulamanın kendi Tor'u (önerilen; engel varsa köprüye geçer)
+# 0 = TOR_PROXY'deki hazır Tor (ör. sistem Tor servisi)
+OWN_TOR=1
+TOR_PROXY=socks5h://127.0.0.1:9050
+# auto = engel varsa köprüye geç · always = hep köprü (Tor kullandığın da gizlenir)
+TOR_BRIDGE=auto
+# 1 = Opera'ya bağlanırken sahte alan adı göster: internet sağlayıcın
+#     "sec-tunnel.com" (Opera VPN) yerine bu adı görür
+HIDE_SNI=1
+FAKE_SNI=www.wikipedia.org

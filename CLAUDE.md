@@ -4,30 +4,35 @@ Bu repo iki bilgisayarda kullanılıyor: ana bilgisayar (Ubuntu 24.04) ve ikinci
 (Ubuntu 22.04). Kurulum ve kullanım için README.md'ye bak. Bu dosyada yalnızca README'den
 çıkmayan, kurulum sırasında yaşanmış sorunlar var.
 
-## Her bilgisayarda ayrıca kurulması gerekenler
+## Dallar
 
-Aşağıdakiler git'te yok (`.gitignore`), her makinede ayrı kurulur. Kullanıcı "eksikleri kur"
-derse önce bunlara bak:
+Tor, köprü (obfs4/Snowflake), `kur.sh` ve güvenlik kontrolü bir süre yalnızca
+`opera-vpn-tepsi` dalındaydı, `main`'de yoktu. İkinci bilgisayar `main`'den kurulduğu için
+"Tor yok, köprü yok" sorunu çıktı. Bunlar `main`'e birleştirildi. Kullanıcı bir özelliğin
+eksik olduğunu söylerse önce `git fetch` yapıp hangi dalda olduğuna bak
+(`git log --oneline --all --graph`) ve yerel kopyanın geride olup olmadığını kontrol et.
 
-- `opera-proxy` ikilisi: README'deki `go install ... opera-proxy@v1.15.0` komutu repo
-  klasörüne derler. Yoksa `./opera-vpn.sh start` "opera-proxy bulunamadı" der.
-- `~/.config/autostart/opera-vpn-tray.desktop`: oturum açılınca simgeyi başlatır.
-- `opera-vpn.conf`, `.tray.pid`: simge kendisi oluşturur, elle oluşturma.
+## Kurulum: `./kur.sh`
+
+Eksik bir şey varsa (opera-proxy, apt paketleri, autostart) önce `./kur.sh` çalıştır.
+apt için sudo şifresi ister; ajan şifre giremediği için kullanıcıdan çalıştırmasını iste.
+Tekrar çalıştırmak güvenli, `opera-vpn.conf` korunur. Kurulan apt paketleri arasında `tor` ve
+`obfs4proxy` var; `snowflake-client` yalnızca depoda varsa kurulur (22.04'te olmayabilir).
+
+Git'te olmayan, her makinede ayrı oluşan dosyalar: `opera-proxy`, `opera-vpn.conf`,
+`.tray.pid`, `~/.config/autostart/opera-vpn-tray.desktop`.
 
 ## Bilinen tuzaklar
 
-**Go sürümü.** opera-proxy v1.15.0'ın `go.mod` dosyası `go 1.24.1` istiyor. Eski Go şu hatayla
-durur: `go.mod:3: invalid go version '1.24.1': must match format 1.23`. Ubuntu 22.04'ün
-apt'deki Go'su 1.18 ve yetersiz. 24.04'ün varsayılan `golang-go` paketi de 1.24'ten eski.
-Çözüm: go.dev/dl'den resmi arşivi `/usr/local/go`'ya kur (sudo ister, adımları kullanıcıya
-ver) ya da sudo olmadan `~/.local/opt/go`'ya aç ve o yolla çağır. `which -a go` ile hangi
-Go'nun önce geldiğini kontrol et: apt'deki `/usr/bin/go` PATH'te `/usr/local/go/bin`'den
-önce gelir ve onu gölgeler.
+**Go sürümü.** opera-proxy v1.15.0 `go 1.24.1` istiyor. Eski Go şu hatayla durur:
+`go.mod:3: invalid go version '1.24.1': must match format 1.23`. Ubuntu 22.04'ün apt Go'su
+1.18, 24.04'ünkü 1.22; ikisi de yetersiz. `kur.sh` uygun Go bulamazsa resmi Go'yu geçici
+olarak indirir, elle Go kurmaya gerek yok. Elle derlenecekse `which -a go` ile hangi Go'nun
+önce geldiğine bak: apt'deki `/usr/bin/go`, PATH'te `/usr/local/go/bin`'i gölgeleyebilir.
 
-**Autostart dosyasında `$PWD`.** İkinci bilgisayarda `Exec=` satırında `$PWD` açılmamış,
-düz metin olarak kalmıştı. Bu yüzden simge oturum açılınca başlamıyordu. `Exec=` satırında
-mutlak yol olduğunu kontrol et:
-`Exec=python3 -I /home/<kullanıcı>/vpn/opera-vpn-tray.py --autostart`
+**Autostart dosyasında `$PWD`.** İkinci bilgisayarda autostart dosyası elle yazılmış ve
+`Exec=` satırında `$PWD` düz metin kalmıştı; simge oturum açılınca başlamıyordu. `kur.sh`
+dosyayı mutlak yolla yeniden yazar. Elle düzeltiyorsan `Exec=` satırında mutlak yol olsun.
 
 ## Doğrulama
 
