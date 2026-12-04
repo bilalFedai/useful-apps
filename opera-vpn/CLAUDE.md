@@ -1,10 +1,19 @@
 # Ajan notları
 
-Bu repo iki bilgisayarda kullanılıyor: ana bilgisayar (Ubuntu 24.04) ve ikinci bilgisayar
+Bu uygulama iki bilgisayarda kullanılıyor: ana bilgisayar (Ubuntu 24.04) ve ikinci bilgisayar
 (Ubuntu 22.04). Kurulum ve kullanım için README.md'ye bak. Bu dosyada yalnızca README'den
 çıkmayan, kurulum sırasında yaşanmış sorunlar var.
 
-## Dallar
+## Konum
+
+Uygulama önce ayrı bir depodaydı (`github.com/bilalFedai/vpn`, `~/vpn`). Artık
+`useful-apps` deposunun `opera-vpn/` klasöründe (`~/useful-apps/opera-vpn`); eski depo
+geçmişiyle birlikte `git subtree` ile buraya alındı. Bir bilgisayarda hâlâ `~/vpn` varsa
+taşınmamış demektir. Taşırken git'te olmayan `opera-proxy` ve `opera-vpn.conf` dosyalarını
+da kopyala, sonra `./kur.sh` çalıştır (autostart dosyasını yeni yolla yeniden yazar).
+Kodda sabit yol yok, her betik kendi klasörünü bulur.
+
+## Dallar (eski `vpn` deposu)
 
 Tor, köprü (obfs4/Snowflake), `kur.sh` ve güvenlik kontrolü bir süre yalnızca
 `opera-vpn-tepsi` dalındaydı, `main`'de yoktu. İkinci bilgisayar `main`'den kurulduğu için

@@ -30,8 +30,8 @@ programlar da bu VPN'i kullanabilir. Üst çubuktaki simgeden VPN açılıp kapa
 ## Kurulum
 
 ```bash
-git clone https://github.com/bilalFedai/vpn.git ~/vpn
-cd ~/vpn
+git clone https://github.com/bilalFedai/useful-apps.git ~/useful-apps
+cd ~/useful-apps/opera-vpn
 ./kur.sh
 ```
 
