@@ -1,0 +1,46 @@
+# Ajan notları
+
+Bu repo iki bilgisayarda kullanılıyor: ana bilgisayar (Ubuntu 24.04) ve ikinci bilgisayar
+(Ubuntu 22.04). Kurulum ve kullanım için README.md'ye bak. Bu dosyada yalnızca README'den
+çıkmayan, kurulum sırasında yaşanmış sorunlar var.
+
+## Dallar
+
+Tor, köprü (obfs4/Snowflake), `kur.sh` ve güvenlik kontrolü bir süre yalnızca
+`opera-vpn-tepsi` dalındaydı, `main`'de yoktu. İkinci bilgisayar `main`'den kurulduğu için
+"Tor yok, köprü yok" sorunu çıktı. Bunlar `main`'e birleştirildi. Kullanıcı bir özelliğin
+eksik olduğunu söylerse önce `git fetch` yapıp hangi dalda olduğuna bak
+(`git log --oneline --all --graph`) ve yerel kopyanın geride olup olmadığını kontrol et.
+
+## Kurulum: `./kur.sh`
+
+Eksik bir şey varsa (opera-proxy, apt paketleri, autostart) önce `./kur.sh` çalıştır.
+apt için sudo şifresi ister; ajan şifre giremediği için kullanıcıdan çalıştırmasını iste.
+Tekrar çalıştırmak güvenli, `opera-vpn.conf` korunur. Kurulan apt paketleri arasında `tor` ve
+`obfs4proxy` var; `snowflake-client` yalnızca depoda varsa kurulur (22.04'te olmayabilir).
+
+Git'te olmayan, her makinede ayrı oluşan dosyalar: `opera-proxy`, `opera-vpn.conf`,
+`.tray.pid`, `~/.config/autostart/opera-vpn-tray.desktop`.
+
+## Bilinen tuzaklar
+
+**Go sürümü.** opera-proxy v1.15.0 `go 1.24.1` istiyor. Eski Go şu hatayla durur:
+`go.mod:3: invalid go version '1.24.1': must match format 1.23`. Ubuntu 22.04'ün apt Go'su
+1.18, 24.04'ünkü 1.22; ikisi de yetersiz. `kur.sh` uygun Go bulamazsa resmi Go'yu geçici
+olarak indirir, elle Go kurmaya gerek yok. Elle derlenecekse `which -a go` ile hangi Go'nun
+önce geldiğine bak: apt'deki `/usr/bin/go`, PATH'te `/usr/local/go/bin`'i gölgeleyebilir.
+
+**Autostart dosyasında `$PWD`.** İkinci bilgisayarda autostart dosyası elle yazılmış ve
+`Exec=` satırında `$PWD` düz metin kalmıştı; simge oturum açılınca başlamıyordu. `kur.sh`
+dosyayı mutlak yolla yeniden yazar. Elle düzeltiyorsan `Exec=` satırında mutlak yol olsun.
+
+## Doğrulama
+
+```bash
+./opera-vpn.sh start                                   # "Başladı ✔  Çıkış IP: ..." yazmalı
+curl -s -m 10 -x http://127.0.0.1:18080 https://ifconfig.me   # Opera IP'si
+curl -s -m 10 https://ifconfig.me                             # gerçek IP, farklı olmalı
+pgrep -af opera-vpn-tray                                      # simge çalışıyor mu
+```
+
+VPN'i test için başlattıysan kullanıcıya söyle. Kapatmak için `./opera-vpn-durdur.sh`.
