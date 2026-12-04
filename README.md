@@ -141,7 +141,16 @@ python3 firefox-gizlilik.py --geri-al  # eski haline döndür (Firefox kapalıyk
 ```
 
 Uygulanınca sitelere saat dilimi UTC, dil İngilizce (ABD) görünür. Konum API'si ve gerçek
-IP'yi sızdırabilen WebRTC kapanır, yalnızca HTTPS açılır.
+IP'yi sızdırabilen WebRTC kapanır, yalnızca HTTPS açılır. Tarayıcı kimliği (User-Agent)
+Windows 11'deki Firefox olarak görünür; Linux kullananlar azınlıkta olduğu için Windows daha
+kalabalık bir grup. Kimlikteki Firefox sürümü kurulu Firefox'tan alınır. Firefox güncellenince
+simgenin otomatik güvenlik kontrolü bu satırı yeniler (`--durum` arada `ESKİ` gösterebilir).
+İndirme sayfaları Linux yerine Windows sürümünü önerebilir.
+
+Kimlik bilerek sabit tutulur, her açılışta değiştirilmez. Kimlik değişse de yazı tipleri,
+ekran kartı (WebGL) ve canvas parmak izi aynı kalır, siteler sizi yine eşleştirir. Üstelik
+"kimliği sürekli değişen ama parmak izi aynı kalan ziyaretçi" daha nadir ve daha kolay ayırt
+edilir. Tor Browser da aynı mantıkla herkesi aynı gösterir.
 
 Firefox tarih ve sayı biçimini (JavaScript `Intl` locale) sistemin bölge ayarından alır.
 Bu hiçbir Firefox ayarıyla değiştirilemez. Sistem bölgesi nadir bir değerse (ör.

@@ -135,19 +135,6 @@ def running_firefox_locale():
     return None
 
 
-def firefox_version():
-    for path in ("/snap/firefox/current/usr/lib/firefox/application.ini",
-                 "/usr/lib/firefox/application.ini", "/usr/lib/firefox-esr/application.ini"):
-        try:
-            with open(path) as f:
-                for line in f:
-                    if line.startswith("Version="):
-                        return line.split("=", 1)[1].strip()
-        except OSError:
-            continue
-    return None
-
-
 def default_browser():
     r = subprocess.run(["xdg-settings", "get", "default-web-browser"],
                        capture_output=True, text=True)
@@ -371,7 +358,14 @@ def judge_browser(r, real, vpn_expected):
                  "açık" if r.get("battery") else "kapalı"))
     mem = r.get("memory")
     rows.append(("Donanım", INFO, f"{r.get('cores')} çekirdek" + (f", {mem} GB bellek" if mem else "")))
-    rows.append(("Tarayıcı kimliği", INFO, r.get("ua", "")))
+    ua = r.get("ua", "")
+    if vpn_expected and "Firefox/" in ua:   # firefox-gizlilik.py kimliği Windows 11 yapar
+        win = "Windows NT" in ua
+        rows.append(("Tarayıcı kimliği", OK if win else WARN,
+                     ua + ("" if win else " — Linux görünüyor; firefox-gizlilik.py uygulandıysa "
+                                          "Firefox'u tamamen kapatıp yeniden aç")))
+    else:
+        rows.append(("Tarayıcı kimliği", INFO, ua))
     return rows
 
 
@@ -424,7 +418,7 @@ def firefox_protection_checks(repair):
     if not profiles:
         return rows, repaired
     enabled = ff.protection_enabled()
-    missing = [p for p in profiles if ff.BEGIN not in ff.read(os.path.join(p, "user.js"))]
+    missing = [p for p in profiles if not ff.is_current(p)]   # yok ya da eski (Firefox güncellendi)
     launcher = bool(ff.our_launchers())
     if enabled and repair and (missing or not launcher):
         with open(os.devnull, "w") as devnull:
@@ -497,7 +491,7 @@ tr.bad th,tr.bad td:last-child{{color:var(--bad)}} tr.warn td:last-child{{color:
 def save_state(ok, problems, extra=None):
     os.makedirs(STATE_DIR, exist_ok=True)
     state = {"time": time.strftime("%Y-%m-%d %H:%M"), "ok": ok, "problems": problems,
-             "firefox_version": firefox_version(), **(extra or {})}
+             "firefox_version": ff.firefox_version(), **(extra or {})}
     tmp = STATE_FILE + ".tmp"
     with open(tmp, "w") as f:
         json.dump(state, f, ensure_ascii=False, indent=1)
@@ -602,7 +596,7 @@ def headless_firefox_test(session, base, vpn_on):
     prof = os.path.join(root, "opera-vpn-kontrol")
     shutil.rmtree(prof, ignore_errors=True)
     os.makedirs(prof)
-    prefs = dict(ff.PREFS)
+    prefs = ff.prefs()
     prefs.update({
         "browser.shell.checkDefaultBrowser": False, "browser.aboutwelcome.enabled": False,
         "datareporting.policy.dataSubmissionEnabled": False,
@@ -654,16 +648,17 @@ def silent():
         else:
             rows = [row for row in judge_browser(r, real, vpn_expected=vpn_on)
                     if row[0] in ("IP adresi", "WebRTC", "Saat dilimi (JavaScript)",
-                                  "Bölge biçimi (locale)", "Konum API'si")]
+                                  "Bölge biçimi (locale)", "Konum API'si",
+                                  "Tarayıcı kimliği")]
             # Bölge biçimi bu testte zorunlu: ayar etkisiz kaldıysa sorun say
             rows = [(n, BAD if n == "Bölge biçimi (locale)" and s == WARN else s, t)
                     for n, s, t in rows]
-            sections.append((f"Firefox {firefox_version() or ''} testi", rows))
+            sections.append((f"Firefox {ff.firefox_version() or ''} testi", rows))
 
     bad = problems_of(sections)
     save_state(not bad, bad, {"repaired": repaired})
     if repaired:
-        notify("Firefox gizlilik ayarları eksikti, yeniden uygulandı. "
+        notify("Firefox gizlilik ayarları eksik ya da eskiydi, yeniden uygulandı. "
                "Etkili olması için Firefox'u yeniden başlat.")
     if bad:
         notify("Güvenlik kontrolü sorun buldu ❌\n" + "\n".join(bad[:5])

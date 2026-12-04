@@ -9,12 +9,14 @@ Ne yapar: VPN açıkken siteler IP'ni Opera'nın (Avrupa) adresi olarak görür 
 JavaScript saat dilimini (Europe/Istanbul) ve dilini gösterir; bu hem nereden
 bağlandığını hem de VPN kullandığını ele verir. Bu ayarlar sitelere saat dilimini
 UTC, dili İngilizce (ABD) gösterir, konum izni sorulmasını kapatır ve gerçek IP'yi
-sızdırabilen WebRTC'yi kapatır.
+sızdırabilen WebRTC'yi kapatır. Tarayıcı kimliğini (User-Agent) Windows 11 Firefox'u
+olarak gösterir.
 
 Ayrıca Firefox'u bölgesel biçimleri en_US olacak şekilde başlatan kişisel bir başlatıcı
 kurar; yoksa sistem bölge ayarı (ör. nadir görülen en-BW) sitelere sızar.
 
-Bedeli: sitelerde saatler UTC ve ABD biçiminde görünebilir, siteler İngilizce açılabilir.
+Bedeli: sitelerde saatler UTC ve ABD biçiminde görünebilir, siteler İngilizce açılabilir,
+indirme sayfaları Linux yerine Windows sürümünü önerebilir.
 Snap, deb ve yeni (~/.config/mozilla) Firefox kurulumlarındaki tüm profillere uygulanır.
 """
 import configparser
@@ -44,6 +46,57 @@ PREFS = {
     # Şifresiz bağlantı yok
     "dom.security.https_only_mode": True,
 }
+
+# Tarayıcı kimliği (User-Agent) Windows 11 gibi görünsün: Linux kullananlar azınlıkta,
+# Windows'ta daha kalabalığın içinde kalınır. Windows 11 de kendini "Windows NT 10.0"
+# diye tanıtır (Firefox ve Chrome bu sürüm numarasını dondurdu). Satırdaki Firefox sürümü
+# kurulu Firefox'tan alınır; sürüm tutmazsa sitenin gördüğü özelliklerle çelişir, bu
+# yüzden guvenlik-kontrolu.py --sessiz Firefox güncellenince satırı yeniler.
+WINDOWS_OSCPU = "Windows NT 10.0; Win64; x64"
+UA_KEYS = ("general.useragent.override", "general.platform.override",
+           "general.oscpu.override", "general.appversion.override")
+APPLICATION_INI = ("/snap/firefox/current/usr/lib/firefox/application.ini",
+                   "/usr/lib/firefox/application.ini", "/usr/lib/firefox-esr/application.ini")
+
+
+def firefox_version():
+    for path in APPLICATION_INI:
+        try:
+            with open(path) as f:
+                for line in f:
+                    if line.startswith("Version="):
+                        return line.split("=", 1)[1].strip()
+        except OSError:
+            continue
+    return None
+
+
+def ua_prefs():
+    """Kurulu Firefox sürümüyle Windows 11 tarayıcı kimliği; sürüm bulunamazsa boş."""
+    major = (firefox_version() or "").split(".")[0]
+    if not major.isdigit():
+        return {}
+    return {
+        "general.useragent.override":
+            f"Mozilla/5.0 ({WINDOWS_OSCPU}; rv:{major}.0) Gecko/20100101 Firefox/{major}.0",
+        "general.platform.override": "Win32",
+        "general.oscpu.override": WINDOWS_OSCPU,
+        "general.appversion.override": "5.0 (Windows)",
+    }
+
+
+def prefs():
+    """Uygulanacak tüm ayarlar (sabitler + o anki Firefox sürümüne göre kimlik)."""
+    return {**PREFS, **ua_prefs()}
+
+
+def block():
+    return "\n".join([BEGIN, *(pref_line(k, v) for k, v in prefs().items()), END]) + "\n"
+
+
+def is_current(profile):
+    """Profilde ayarlar var ve kurulu Firefox sürümüne göre güncel mi?"""
+    return block() in read(os.path.join(profile, "user.js"))
 
 # Firefox, JavaScript'in tarih/sayı biçimi (Intl) için sistemin bölge ayarını kullanır ve
 # bunu hiçbir Firefox ayarı değiştiremez (resistFingerprinting bile). Sistem bölgesi ör.
@@ -149,12 +202,11 @@ def apply(profile):
             if os.path.exists(src):
                 shutil.copy2(src, backup)
         print(f"  yedek: {backup}")
-    block = "\n".join([BEGIN, *(pref_line(k, v) for k, v in PREFS.items()), END]) + "\n"
     text = strip_block(current)
     if text and not text.endswith("\n"):
         text += "\n"
     with open(user_js, "w", encoding="utf-8") as f:
-        f.write(text + block)
+        f.write(text + block())
 
 
 def locale_available():
@@ -227,8 +279,9 @@ def revert(profile):
     prefs_js = os.path.join(profile, "prefs.js")
     lines = read(prefs_js).splitlines()
     pat = re.compile(r'^user_pref\("([^"]+)"')
-    keep = [l for l in lines if not (pat.match(l) and pat.match(l).group(1) in PREFS)]
-    restored = [l for l in old.splitlines() if pat.match(l) and pat.match(l).group(1) in PREFS]
+    ours = set(PREFS) | set(UA_KEYS)
+    keep = [l for l in lines if not (pat.match(l) and pat.match(l).group(1) in ours)]
+    restored = [l for l in old.splitlines() if pat.match(l) and pat.match(l).group(1) in ours]
     with open(prefs_js, "w", encoding="utf-8") as f:
         f.write("\n".join(keep + restored) + "\n")
     print(f"  geri alındı ({len(restored)} ayar yedekteki değerine döndü"
@@ -244,7 +297,13 @@ def main():
 
     if mode == "--durum":
         for p in profs:
-            print(("UYGULANDI  " if BEGIN in read(os.path.join(p, "user.js")) else "yok        ") + p)
+            if is_current(p):
+                state = "UYGULANDI  "
+            elif BEGIN in read(os.path.join(p, "user.js")):
+                state = "ESKİ       "   # Firefox güncellenmiş ya da yeni ayar eklenmiş
+            else:
+                state = "yok        "
+            print(state + p)
         for l in our_launchers():
             print("UYGULANDI  " + l)
         return 0
