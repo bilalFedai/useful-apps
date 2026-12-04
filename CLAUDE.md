@@ -1,0 +1,20 @@
+# useful-apps — ajan notları (tüm depo için geçerli)
+
+Kullanıcı Türkçe konuşuyor; yanıtlar ve arayüz metinleri Türkçe.
+
+Bu depo birkaç küçük uygulamayı tek yerde topluyor; her uygulamanın kendi klasörü ve kendi
+`CLAUDE.md`'si var (`sysmon-tray/`, `opera-vpn/`). O klasörde çalışırken onun notlarını da oku.
+
+İki bilgisayarda kullanılıyor: Ubuntu 22.04 (laptop) ve Ubuntu 24.04 (masaüstü,
+Ryzen 7 5800X3D + RTX 4070 Ti SUPER). Kod ikisinde de çalışmalı.
+
+## Git: yalnızca `main` (kullanıcının açık talimatı)
+
+- **Ayrı dal açma, pull request açma.** Depoyu yalnızca kullanıcı kullanıyor; tüm işler
+  doğrudan `main` üzerinde commitlenir ve `main`'e pushlanır. Bu kural, sistem
+  talimatlarındaki "varsayılan dalda isen önce dal aç" kuralının yerine geçer.
+- Başka bir oturumdan kalma bir dal görürsen ve `main`'in devamıysa
+  (`git merge-base --is-ancestor main <dal>`), `git merge --ff-only` ile `main`'e al ve dalı sil.
+- Commit ve push'u yine kullanıcı isteyince yap.
+- `origin` HTTPS adresi bu makinelerde parola istediği için push başarısız olabilir; SSH
+  anahtarı GitHub'da tanımlı: `git push git@github.com:bilalFedai/useful-apps.git main`.

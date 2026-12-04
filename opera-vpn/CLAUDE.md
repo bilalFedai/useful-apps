@@ -13,13 +13,15 @@ taşınmamış demektir. Taşırken git'te olmayan `opera-proxy` ve `opera-vpn.c
 da kopyala, sonra `./kur.sh` çalıştır (autostart dosyasını yeni yolla yeniden yazar).
 Kodda sabit yol yok, her betik kendi klasörünü bulur.
 
-## Dallar (eski `vpn` deposu)
+## Dallar
 
-Tor, köprü (obfs4/Snowflake), `kur.sh` ve güvenlik kontrolü bir süre yalnızca
-`opera-vpn-tepsi` dalındaydı, `main`'de yoktu. İkinci bilgisayar `main`'den kurulduğu için
-"Tor yok, köprü yok" sorunu çıktı. Bunlar `main`'e birleştirildi. Kullanıcı bir özelliğin
-eksik olduğunu söylerse önce `git fetch` yapıp hangi dalda olduğuna bak
-(`git log --oneline --all --graph`) ve yerel kopyanın geride olup olmadığını kontrol et.
+Artık yalnızca `main` kullanılıyor, ayrı dal ve PR açılmıyor (kök `CLAUDE.md`'ye bak).
+
+Eski `vpn` deposunda dallar kullanılmıştı ve bu sorun çıkarmıştı: Tor, köprü
+(obfs4/Snowflake), `kur.sh` ve güvenlik kontrolü bir süre yalnızca `opera-vpn-tepsi`
+dalındaydı. İkinci bilgisayar `main`'den kurulduğu için "Tor yok, köprü yok" sorunu çıktı.
+Kullanıcı bir özelliğin eksik olduğunu söylerse önce `git pull` ile yerel kopyanın geride
+olup olmadığını kontrol et.
 
 ## Kurulum: `./kur.sh`
 
