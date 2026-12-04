@@ -92,6 +92,23 @@ Araç çubuğundaki FoxyProxy düğmesinden bu proxy'yi seçerek açın, **Disab
 
 VPN açıkken kontrol için: `curl -x http://127.0.0.1:18080 https://ifconfig.me`
 
+### Opera VPN'in açamadığı siteler (ör. gofile.io)
+
+Bazı siteler Opera VPN üzerinden açılmaz: Opera'nın sunucusu bağlantıyı kurmaz (`502` / `500`).
+**gofile.io** böyle (Aralık 2026'da EU, AS ve AM bölgelerinin üçünde de denendi; bölge değiştirmek
+işe yaramıyor). Bu siteleri VPN dışında bırakın; diğer her şey VPN'den geçmeye devam eder:
+
+- **Firefox / FoxyProxy:** Options → Proxies → Opera VPN proxy'si → **Patterns**:
+  Include `*` (Wildcard), Exclude `*gofile.io*` (Wildcard) → Kaydet. Araç çubuğundaki
+  FoxyProxy düğmesinden **Proxy by Patterns** seçin.
+- **JDownloader 2:** Ayarlar → Bağlantı Yöneticisi. Opera VPN satırında **Filtre** →
+  Kara liste → `gofile.io`. **"Proxy yok"** satırını işaretleyin ve onun Filtre'sini
+  Beyaz liste → `gofile.io` yapın. Böylece yalnızca gofile doğrudan bağlanır; VPN kapalıyken
+  diğer indirmeler yine gerçek IP ile başlamaz.
+
+Siteyi illa gizli IP ile açmak gerekiyorsa Tor (menüden) çalışıyor ama çok yavaş
+(gofile ana sayfası 40 sn'de açılmadı).
+
 ## Gizlilik
 
 ### Kim neyi görür?

@@ -45,6 +45,18 @@ olarak indirir, elle Go kurmaya gerek yok. Elle derlenecekse `which -a go` ile h
 `Exec=` satırında `$PWD` düz metin kalmıştı; simge oturum açılınca başlamıyordu. `kur.sh`
 dosyayı mutlak yolla yeniden yazar. Elle düzeltiyorsan `Exec=` satırında mutlak yol olsun.
 
+**Opera VPN'in açmadığı siteler (gofile.io).** Kullanıcı "VPN ile X sitesine giremiyorum"
+derse önce doğrudan ve proxy üzerinden karşılaştır:
+`curl -sS -m 20 -x http://127.0.0.1:18080 -o /dev/null -w '%{http_code}\n' https://X` → `000` +
+"502 from proxy after CONNECT" ve `opera-proxy` logunda "bad response from upstream proxy
+server: 500" ise engel Opera tarafında. gofile.io (ve `api.gofile.io`) Aralık 2026'da EU/AS/AM
+üç bölgede de böyleydi, doğrudan erişim çalışıyordu. Yerel DNS ile çözülen IP'ye CONNECT
+(`curl --connect-to gofile.io:443:<IP>:443 -x ...`) de 502 verdi: engel alan adında değil, Opera
+sunucusu gofile IP'lerine ulaşamıyor; yerel DNS çözüm değil. opera-proxy SOCKS desteklemiyor. Çözüm: siteyi FoxyProxy'de Exclude
+pattern'e, JDownloader'da proxy filtresine almak (README "Opera VPN'in açamadığı siteler").
+Başka bölgeyi denemek için çalışan VPN'e dokunmadan ikinci bir örnek aç:
+`./opera-proxy -country AS -bind-address 127.0.0.1:18091` (test bitince kapat).
+
 ## Doğrulama
 
 ```bash
