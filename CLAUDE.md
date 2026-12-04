@@ -3,10 +3,12 @@
 Kullanıcı Türkçe konuşuyor; yanıtlar ve arayüz metinleri Türkçe.
 
 Bu depo birkaç küçük uygulamayı tek yerde topluyor; her uygulamanın kendi klasörü ve kendi
-`CLAUDE.md`'si var (`sysmon-tray/`, `opera-vpn/`). O klasörde çalışırken onun notlarını da oku.
+`CLAUDE.md`'si var (`sysmon-tray/`, `opera-vpn/`, `netmon-tray/`). O klasörde çalışırken onun
+notlarını da oku.
 
-İki bilgisayarda kullanılıyor: Ubuntu 22.04 (laptop) ve Ubuntu 24.04 (masaüstü,
-Ryzen 7 5800X3D + RTX 4070 Ti SUPER). Kod ikisinde de çalışmalı.
+İki bilgisayarda kullanılıyor: Ubuntu 22.04 (laptop, Wi-Fi) ve Ubuntu 24.04 (masaüstü,
+Ryzen 7 5800X3D + RTX 4070 Ti SUPER, **ethernet ile bağlı**). Kod ikisinde de çalışmalı;
+ağla ilgili özellikler masaüstünde kablolu bağlantıya göre doğrulanmalı.
 
 ## Git: yalnızca `main` (kullanıcının açık talimatı)
 
