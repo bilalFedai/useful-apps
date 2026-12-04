@@ -31,6 +31,12 @@ Kullanıcı birkaç günde bir "kayda bak" diyecek; ajanın bu kayıtları okuyu
 Kayıtlar `netmon-tray/kayit/` klasöründe; git'te yok, yalnızca o bilgisayarda var:
 - `kesintiler.log`: her kesinti, olduğu anda yazılır.
 - `durum.log`: 15 dakikada bir özet satırı.
+- `taramalar.log`: her taramada görülen tüm ağlar, ağ başına bir satır. Kullanıcı bundan "en az
+  kullanılan kanal" seçimi isteyecek: kanal başına komşu sayısı / sinyal toplamı, gün içi
+  saatlere göre. 2.4'te 1/6/11 ve çakışma (±3) hesaba katılmalı. Not: tarama laptoptan yapılıyor;
+  modemin / genişleticinin bulunduğu yerde komşu sinyalleri farklı olabilir. Ayrıca genişleticinin
+  2.4 kanalı modemi izlemiyor (genişletici arayüz şifresi unutulmuş), bu yüzden 2.4 kanalını
+  değiştirmek ikisinde birden ayar gerektirir. 5 GHz'te genişletici modemi izliyor.
 
 Bakılacaklar:
 - Yeni "genişletici … bağlantıyı kesti" ya da "Bağlantı, Wi-Fi kopmadan N sn önce gitti" kesintileri.
@@ -65,6 +71,9 @@ adımlar:
   `kesintiler.log` açılışta buraya taşınır (`migrate_old_log`).
 - Kesinti kaydı: `kayit/kesintiler.log`, sekmeyle ayrılmış (`append_outage` / `load_outages`).
   Açılışta son 50'si yüklenir, menüde 10'u gösterilir. Dosya hiç budanmıyor (satır başına ~300 bayt).
+- Tarama kaydı `kayit/taramalar.log` (`append_scan`, `_survey_done` içinde; açılış taraması dahil her
+  taramada). "kim": modem = `same_device(b, gw_mac)`, genişletici = aynı SSID ya da kendi MAC'lere
+  benziyor, gerisi komşu. Durum ve tarama kaydı `append_tsv` ile yazılır (sınır `LOG_MAX` 1 GB).
 - Durum kaydı `kayit/durum.log` (`_periodic` → `_write_status`): her çeyrek saat dilimi değişince
   bir satır yazılır, ayrı bir zamanlayıcı ya da cron yok, ölçüm döngüsü tetikliyor. Wi-Fi'de satır
   taramadan sonra yazılır. Tarama: `NetworkManagerInfo.scan()` arka planda `--rescan yes`, ardından

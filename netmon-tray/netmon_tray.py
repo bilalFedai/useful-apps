@@ -97,7 +97,8 @@ def _log_dir():
 LOG_DIR = _log_dir()
 OUTAGE_LOG = os.path.join(LOG_DIR, "kesintiler.log")   # kalıcı kesinti kaydı (sekmeyle ayrılmış)
 STATUS_LOG = os.path.join(LOG_DIR, "durum.log")        # 15 dakikalık bağlantı / kanal özeti
-STATUS_LOG_MAX = 1024 * 1024 * 1024                     # 1 GB aşılınca eski yarısı budanır (~40 KB/gün)
+SCAN_LOG = os.path.join(LOG_DIR, "taramalar.log")      # her taramada görülen tüm Wi-Fi ağları
+LOG_MAX = 1024 * 1024 * 1024   # durum / tarama kaydı 1 GB'ı aşınca eski yarısı budanır (~40 + ~150 KB/gün)
 OUTAGE_KEEP = 50          # bellekte tutulan kesinti sayısı (dosyada hepsi kalır)
 OUTAGE_MENU = 10          # menüde gösterilen kesinti sayısı
 STATUS_INTERVAL = 15 * 60      # durum kaydı ve Wi-Fi kanal taraması aralığı (saat başı, :15, :30, :45)
@@ -620,25 +621,39 @@ def migrate_old_log():
             print(f"Eski kesinti kaydı taşınamadı: {e}", file=sys.stderr)
 
 
-def append_status(fields):
-    """durum.log'a bir satır ekle; dosya çok büyüdüyse eski yarısını at."""
+def append_tsv(path, header, rows):
+    """Sekmeyle ayrılmış kayda satır(lar) ekle; dosya LOG_MAX'ı aştıysa eski yarısını at."""
     try:
         os.makedirs(LOG_DIR, exist_ok=True)
-        if os.path.exists(STATUS_LOG) and os.path.getsize(STATUS_LOG) > STATUS_LOG_MAX:
-            with open(STATUS_LOG, encoding="utf-8") as f:
+        if os.path.exists(path) and os.path.getsize(path) > LOG_MAX:
+            with open(path, encoding="utf-8") as f:
                 lines = f.readlines()
             head = [x for x in lines[:5] if x.startswith("#")]
-            with open(STATUS_LOG, "w", encoding="utf-8") as f:
+            with open(path, "w", encoding="utf-8") as f:
                 f.writelines(head + lines[len(lines) // 2:])
-        new = not os.path.exists(STATUS_LOG)
-        with open(STATUS_LOG, "a", encoding="utf-8") as f:
+        new = not os.path.exists(path)
+        with open(path, "a", encoding="utf-8") as f:
             if new:
-                f.write("# Ağ Monitörü durum kaydı (15 dakikada bir) — sekmeyle ayrılmış sütunlar:\n"
-                        "# zaman\tbağlantı\tinternet (ort / en kötü / kayıp / titreşim)\tmodem (ort / kayıp)"
-                        "\tkesinti\tkanal durumu\tkendi cihazlar\tçakışan komşular\n")
-            f.write("\t".join(str(x).replace("\t", " ").replace("\n", " ") for x in fields) + "\n")
+                f.write(header)
+            for fields in rows:
+                f.write("\t".join(str(x).replace("\t", " ").replace("\n", " ") for x in fields) + "\n")
     except OSError as e:
-        print(f"Durum kaydı yazılamadı: {e}", file=sys.stderr)
+        print(f"Kayıt yazılamadı ({path}): {e}", file=sys.stderr)
+
+
+def append_status(fields):
+    append_tsv(STATUS_LOG,
+               "# Ağ Monitörü durum kaydı (15 dakikada bir) — sekmeyle ayrılmış sütunlar:\n"
+               "# zaman\tbağlantı\tinternet (ort / en kötü / kayıp / titreşim)\tmodem (ort / kayıp)"
+               "\tkesinti\tkanal durumu\tkendi cihazlar\tçakışan komşular\n", [fields])
+
+
+def append_scan(rows):
+    """Bir Wi-Fi taramasında görülen bütün ağlar (iki bant, tüm kanallar), ağ başına bir satır.
+    rows: (zaman, bant, kanal, sinyal, kim, ssid, bssid)"""
+    append_tsv(SCAN_LOG,
+               "# Ağ Monitörü Wi-Fi taramaları (15 dakikada bir; görülen her ağ bir satır) — sekmeyle ayrılmış:\n"
+               "# zaman\tbant\tkanal\tsinyal %\tkim (modem / genişletici / komşu)\tağ adı\tBSSID\n", rows)
 
 
 def append_outage_header():
@@ -1386,6 +1401,17 @@ class TrayApp:
         self.survey_busy = False
         try:
             nm = self.last["nm"] if self.last else {}
+            if rows:
+                ts = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+                def who(b, name):
+                    if self.gw_mac and same_device(b, self.gw_mac):
+                        return "modem"
+                    if (nm.get("ssid") and name == nm["ssid"]) or any(same_device(b, m) for m in own):
+                        return "genişletici"
+                    return "komşu"
+                append_scan(sorted(((ts, band_name(f), ch, sig, who(b, name), name or "(gizli)", b.upper())
+                                    for b, name, ch, f, sig in rows), key=lambda r: (r[1], r[2] or 0, -(r[3] or 0))))
             if rows and nm.get("bssid"):
                 prev, self.survey = self.survey, wifi_survey(rows, own, nm.get("ssid"), nm["bssid"], nm.get("freq"))
                 self._survey_notify(self.survey, prev)

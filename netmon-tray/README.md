@@ -49,13 +49,17 @@ Kullanıcı `sudo` grubundaysa Ubuntu şifre sormaz. "Otomatik" seçeneği modem
 Ayarlar: `~/.config/netmon-tray/config.json`.
 
 Kayıtlar uygulama klasöründeki `kayit/` altında; git'e girmez (`.gitignore`), her bilgisayarda ayrı
-tutulur. Klasöre yazılamıyorsa `~/.local/state/netmon-tray/` kullanılır. İki dosya var, ikisi de
+tutulur. Klasöre yazılamıyorsa `~/.local/state/netmon-tray/` kullanılır. Üç dosya var, hepsi
 sekmeyle ayrılmış:
 - `kesintiler.log`: her kesinti, olduğu anda (başlangıç, süre, tür, bağlantı, olaylar, yorum)
 - `durum.log`: her saatin :00, :15, :30 ve :45'inde bir satır. Satırda bağlantı (cihaz, bant,
   kanal, sinyal; ethernet'te hız, kablo kopması, hatalı paket), son 15 dakikanın internet ve modem
   gecikmesi / kaybı, o aradaki kesinti sayısı, kanal durumu (en sakin 2.4 GHz kanalı dahil), modem
-  ile genişleticinin kanalları ve çakışan komşu ağlar yer alır. Dosya 1 GB'ı geçince (günde ~40 KB, yani pratikte hiç) eski yarısı silinir.
+  ile genişleticinin kanalları ve çakışan komşu ağlar yer alır. Dosyalar 1 GB'ı geçince (günde ~200 KB, yani pratikte hiç) eski yarısı silinir.
+
+- `taramalar.log`: her Wi-Fi taramasında görülen **bütün** ağlar (iki bant, tüm kanallar; ağ başına
+  bir satır: zaman, bant, kanal, sinyal, modem / genişletici / komşu, ağ adı, BSSID). En az
+  kullanılan kanalı seçmek için.
 
 Wi-Fi taraması 15 dakikada bir birkaç saniye sürer; bu sırada gecikmede kısa bir sıçrama
 görülebilir.
