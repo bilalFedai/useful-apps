@@ -17,6 +17,7 @@ import json
 import math
 import os
 import random
+import re
 import select
 import shutil
 import signal
@@ -77,6 +78,31 @@ CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 RUNTIME_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/{APP_ID}-{os.getuid()}", APP_ID)
 AUTOSTART_FILE = os.path.expanduser(f"~/.config/autostart/{APP_ID}.desktop")
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), APP_ID)
+
+
+def _log_dir():
+    """Kayıtlar uygulama klasöründeki kayit/ altında (git'e girmez, .gitignore); klasöre
+    yazılamıyorsa ~/.local/state/netmon-tray."""
+    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kayit")
+    try:
+        os.makedirs(d, exist_ok=True)
+        if os.access(d, os.W_OK):
+            return d
+    except OSError:
+        pass
+    return STATE_DIR
+
+
+LOG_DIR = _log_dir()
+OUTAGE_LOG = os.path.join(LOG_DIR, "kesintiler.log")   # kalıcı kesinti kaydı (sekmeyle ayrılmış)
+STATUS_LOG = os.path.join(LOG_DIR, "durum.log")        # 15 dakikalık bağlantı / kanal özeti
+STATUS_LOG_MAX = 1024 * 1024 * 1024                     # 1 GB aşılınca eski yarısı budanır (~40 KB/gün)
+OUTAGE_KEEP = 50          # bellekte tutulan kesinti sayısı (dosyada hepsi kalır)
+OUTAGE_MENU = 10          # menüde gösterilen kesinti sayısı
+STATUS_INTERVAL = 15 * 60      # durum kaydı ve Wi-Fi kanal taraması aralığı (saat başı, :15, :30, :45)
+STRONG_NEIGHBOR = 40           # bu sinyal (%) ve üstündeki komşu ağ "güçlü" sayılır
+NOTIFY_GAP = 6 * 3600          # aynı kanal uyarısı en fazla 6 saatte bir
 
 # İnternet hedefleri: ikisine birden ping atılır, en hızlı yanıt alınır. Biri ICMP'yi
 # engellese bile "internet yok" yanlış alarmı verilmez.
@@ -119,7 +145,7 @@ GW_LIMITS = {"ethernet": (5, 20), "wifi": (30, 80), "virtual": (30, 80), None: (
 
 GREEN, AMBER, RED = (0.36, 0.84, 0.45), (0.98, 0.75, 0.20), (0.95, 0.30, 0.25)
 
-DEFAULTS = {"interval": 2, "history": 300, "notify": True}
+DEFAULTS = {"interval": 2, "history": 300, "notify": True, "dot": False}
 
 
 # ───────────────────────────── yardımcılar ──────────────────────────────
@@ -339,6 +365,303 @@ def eth_info(iface):
     }
 
 
+def gateway_mac(ip):
+    """Ağ geçidinin (modemin) MAC adresi, ARP tablosundan."""
+    for line in (read_file("/proc/net/arp", "") or "").splitlines()[1:]:
+        p = line.split()
+        if len(p) >= 4 and p[0] == ip and p[3] != "00:00:00:00:00:00":
+            return p[3].lower()
+    return None
+
+
+def _mac_bytes(mac):
+    try:
+        b = [int(x, 16) for x in mac.split(":")]
+        return b if len(b) == 6 else None
+    except (AttributeError, ValueError):
+        return None
+
+
+def device_key(mac):
+    """Aynı cihazın MAC'lerini eşler: bir modem/genişletici her bant ve gizli mesh ağı için
+    yalnızca son baytı (ve ilk bayttaki "yerel yönetilen" bitlerini) farklı MAC kullanır.
+    Örn. modem c0:2e:5f:fd:15:38 (LAN) / :39 (2.4 GHz) / :3a (5 GHz)."""
+    b = _mac_bytes(mac)
+    return (b[0] & 0xF1, *b[1:5]) if b else None
+
+
+def band_name(freq):
+    if not freq:
+        return ""
+    return "2.4 GHz" if freq < 3000 else "5 GHz" if freq < 5925 else "6 GHz"
+
+
+def freq_channel(freq):
+    if not freq:
+        return None
+    freq = int(freq)
+    if freq == 2484:
+        return 14
+    if 2400 < freq < 2500:
+        return (freq - 2407) // 5
+    if 5000 < freq < 5925:
+        return (freq - 5000) // 5
+    if freq >= 5925:
+        return (freq - 5950) // 5
+    return None
+
+
+def channel_overlap(band, mine, other):
+    """İki kanal birbirine parazit yapar mı?
+    2.4 GHz: 20 MHz yayın 4 kanal genişliğinde; 1-5-9-13 birbirine karışmaz, aradakiler karışır.
+    5/6 GHz: modem ve genişletici 80 MHz kullanıyor; aynı 80 MHz blokta (36-48, 52-64, …) olanlar."""
+    if mine is None or other is None:
+        return False
+    if band == "2.4 GHz":
+        return abs(mine - other) <= 3
+    return (mine - 36) // 16 == (other - 36) // 16 if band == "5 GHz" else (mine - 1) // 16 == (other - 1) // 16
+
+
+def same_device(a, b):
+    """Gevşek cihaz eşleşmesi: device_key aynı ya da 2-3. ve 5. baytlar aynı (modemin gizli mesh
+    ağı c2:2e:5f:9d:15:39 gibi 4. baytı da değiştiren MAC'ler için)."""
+    x, y = _mac_bytes(a), _mac_bytes(b)
+    if not x or not y:
+        return False
+    return device_key(a) == device_key(b) or (x[1:3] == y[1:3] and x[4] == y[4])
+
+
+def wifi_survey(rows, own_macs, ssid, bssid, freq):
+    """Tarama satırlarından (bssid, ssid, kanal, frekans, sinyal) bağlı olunan kanalın durumu.
+    own_macs: kendi cihazlarımızın (modem, genişletici) bilinen MAC'leri."""
+    band, mine = band_name(freq), freq_channel(freq)
+
+    def is_own(r):
+        return (ssid and r[1] == ssid) or any(same_device(r[0], m) for m in own_macs)
+
+    same_band = [r for r in rows if band_name(r[3]) == band]
+    neighbors = sorted((r for r in same_band if not is_own(r) and channel_overlap(band, mine, r[2])),
+                       key=lambda r: -(r[4] or 0))
+    strong = [r for r in neighbors if (r[4] or 0) >= STRONG_NEIGHBOR]
+    level = "kalabalık" if len(strong) >= 3 else "orta" if strong else "sakin"
+    # aynı adı yayınlayan kendi erişim noktalarımızın bu banttaki kanalları
+    own = {}
+    for r in same_band:
+        if ssid and r[1] == ssid and r[2]:
+            own[r[0]] = r[2]
+    clash = None
+    if band == "2.4 GHz":
+        chans = sorted(set(own.values()))
+        if len(chans) > 1 and chans[-1] - chans[0] <= 3:
+            clash = chans   # kendi cihazlarımız yan yana kanallarda: birbirine parazit yapıyor
+    best = None
+    if band == "2.4 GHz":
+        others = [r for r in same_band if not is_own(r) and r[2]]
+        weight = {0: 1.0, 1: 0.7, 2: 0.4, 3: 0.15}
+
+        def score(ch):
+            return sum((r[4] or 0) * weight.get(abs(ch - r[2]), 0) for r in others)
+        best = min(range(1, 12), key=lambda ch: (score(ch), ch not in (1, 6, 11), ch))
+    return {"t": time.time(), "band": band, "chan": mine, "bssid": bssid, "neighbors": neighbors,
+            "strong": strong, "level": level, "own": own, "clash": clash, "best": best,
+            "rows": rows}
+
+
+# 802.11 bağlantı kesme neden kodları (sık görülenler)
+WIFI_REASONS = {
+    1: "neden belirtilmedi",
+    2: "kimlik doğrulama geçersiz",
+    3: "cihaz kapandı ya da yeniden başladı",
+    4: "uzun süre işlem olmadı",
+    5: "cihaz aşırı yüklü",
+    6: "protokol hatası", 7: "protokol hatası",
+    8: "cihazdan ayrılındı",
+    12: "başka erişim noktasına yönlendirildi",
+    14: "şifreleme hatası",
+    15: "Wi-Fi şifresi el sıkışması zaman aşımı",
+    16: "Wi-Fi şifresi el sıkışması zaman aşımı",
+    23: "kimlik doğrulama başarısız",
+    34: "çok fazla paket kaybı (zayıf sinyal ya da parazit)",
+}
+
+_RE_DISC = re.compile(r"CTRL-EVENT-DISCONNECTED bssid=(\S+) reason=(\d+)(.*locally_generated=1)?")
+_RE_CONN = re.compile(r"CTRL-EVENT-CONNECTED - Connection to (\S+) completed")
+_RE_ASSOC = re.compile(r"Trying to associate with (\S+) \(SSID='.*' freq=(\d+) MHz\)")
+_RE_LOST = re.compile(r"Connection to AP (\S+) lost")
+_journal_ok = None
+
+
+def journal_readable():
+    """Sistem günlüğü okunabiliyor mu (kullanıcı adm / systemd-journal grubunda mı)."""
+    global _journal_ok
+    if _journal_ok is None:
+        try:
+            r = subprocess.run(["journalctl", "-q", "--no-pager", "-n", "1", "-t", "kernel", "-o", "cat"],
+                               capture_output=True, text=True, timeout=10)
+            _journal_ok = r.returncode == 0 and bool(r.stdout.strip())
+        except (OSError, subprocess.SubprocessError):
+            _journal_ok = False
+    return _journal_ok
+
+
+def wifi_events(iface, since, until):
+    """Günlükten Wi-Fi olayları: (zaman, tür, bssid, neden, yerel) listesi ve bssid -> frekans.
+    Günlük okunamıyorsa None."""
+    if not iface or not journal_readable():
+        return None
+    try:
+        r = subprocess.run(["journalctl", "-q", "--no-pager", "-o", "json",
+                            "--since", f"@{int(since)}", "--until", f"@{int(until) + 1}",
+                            "-t", "wpa_supplicant", "-t", "kernel"],
+                           capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    events, freqs = [], {}
+    prefix = f"{iface}: "
+    for line in r.stdout.splitlines():
+        try:
+            j = json.loads(line)
+            msg = j.get("MESSAGE")
+            t = int(j["__REALTIME_TIMESTAMP"]) / 1e6
+        except (ValueError, KeyError, TypeError):
+            continue
+        if not isinstance(msg, str) or not msg.startswith(prefix):
+            continue
+        ident = j.get("SYSLOG_IDENTIFIER")
+        if ident == "wpa_supplicant":
+            if m := _RE_DISC.search(msg):
+                events.append((t, "disc", m[1].lower(), int(m[2]), bool(m[3])))
+            elif m := _RE_CONN.search(msg):
+                events.append((t, "conn", m[1].lower(), None, False))
+            elif m := _RE_ASSOC.search(msg):
+                freqs[m[1].lower()] = int(m[2])
+            elif "CTRL-EVENT-BEACON-LOSS" in msg:
+                events.append((t, "beacon", None, None, False))
+        elif ident == "kernel" and (m := _RE_LOST.search(msg)):
+            events.append((t, "lost", m[1].lower(), None, False))
+    return events, freqs
+
+
+def describe_wifi(events, freqs, start, role_of):
+    """Wi-Fi olaylarını okunur adımlara çevir. (adımlar, ilk kopma zamanı)"""
+    steps, first_disc, signal_lost_t = [], None, None
+    for t, kind, bssid, reason, local in events:
+        if kind in ("beacon", "lost"):
+            if signal_lost_t is None or t - signal_lost_t > 5:
+                steps.append("sinyal kayboldu")
+            signal_lost_t = t
+            continue
+        who = role_of(bssid)
+        band = band_name(freqs.get(bssid))
+        where = f"{who} {band}".strip()
+        if kind == "disc":
+            if first_disc is None:
+                first_disc = t
+            if local:
+                if signal_lost_t is not None and t - signal_lost_t < 15:
+                    continue  # "sinyal kayboldu" zaten yazıldı
+                steps.append(f"bilgisayar {where} bağlantısını kesti")
+            else:
+                steps.append(f"{where} bağlantıyı kesti ({WIFI_REASONS.get(reason, f'neden {reason}')})")
+        elif kind == "conn":
+            steps.append(f"bağlandı: {where}")
+    return steps, first_disc
+
+
+def wrap_steps(steps, width=95):
+    """Adımları ' → ' ile birleştirip menü için satırlara böl."""
+    lines, cur = [], ""
+    for st in steps:
+        add = st if not cur else " → " + st
+        if cur and len(cur) + len(add) > width:
+            lines.append(cur)
+            cur = "→ " + st
+        else:
+            cur += add
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def load_outages():
+    """Kalıcı kayıttan son kesintiler (en yenisi başta)."""
+    out = []
+    try:
+        with open(OUTAGE_LOG, encoding="utf-8") as f:
+            lines = f.readlines()
+    except OSError:
+        return out
+    for line in lines[-OUTAGE_KEEP:]:
+        if line.startswith("#"):
+            continue
+        p = line.rstrip("\n").split("\t")
+        if len(p) < 3:
+            continue
+        try:
+            start = datetime.strptime(p[0], "%Y-%m-%d %H:%M:%S").timestamp()
+            dur = float(p[1])
+        except ValueError:
+            continue
+        out.append({"start": start, "dur": dur, "kind": p[2],
+                    "context": p[3] if len(p) > 3 else "",
+                    "steps": [x for x in p[4].split(" → ") if x] if len(p) > 4 and p[4] else [],
+                    "hint": p[5] if len(p) > 5 else ""})
+    out.reverse()
+    return out
+
+
+def migrate_old_log():
+    """Eski konumdaki (~/.local/state/netmon-tray) kesinti kaydını kayit/ klasörüne taşı."""
+    old = os.path.join(STATE_DIR, "kesintiler.log")
+    if old != OUTAGE_LOG and os.path.exists(old) and not os.path.exists(OUTAGE_LOG):
+        try:
+            shutil.move(old, OUTAGE_LOG)
+        except OSError as e:
+            print(f"Eski kesinti kaydı taşınamadı: {e}", file=sys.stderr)
+
+
+def append_status(fields):
+    """durum.log'a bir satır ekle; dosya çok büyüdüyse eski yarısını at."""
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        if os.path.exists(STATUS_LOG) and os.path.getsize(STATUS_LOG) > STATUS_LOG_MAX:
+            with open(STATUS_LOG, encoding="utf-8") as f:
+                lines = f.readlines()
+            head = [x for x in lines[:5] if x.startswith("#")]
+            with open(STATUS_LOG, "w", encoding="utf-8") as f:
+                f.writelines(head + lines[len(lines) // 2:])
+        new = not os.path.exists(STATUS_LOG)
+        with open(STATUS_LOG, "a", encoding="utf-8") as f:
+            if new:
+                f.write("# Ağ Monitörü durum kaydı (15 dakikada bir) — sekmeyle ayrılmış sütunlar:\n"
+                        "# zaman\tbağlantı\tinternet (ort / en kötü / kayıp / titreşim)\tmodem (ort / kayıp)"
+                        "\tkesinti\tkanal durumu\tkendi cihazlar\tçakışan komşular\n")
+            f.write("\t".join(str(x).replace("\t", " ").replace("\n", " ") for x in fields) + "\n")
+    except OSError as e:
+        print(f"Durum kaydı yazılamadı: {e}", file=sys.stderr)
+
+
+def append_outage_header():
+    os.makedirs(LOG_DIR, exist_ok=True)
+    if not os.path.exists(OUTAGE_LOG):
+        with open(OUTAGE_LOG, "w", encoding="utf-8") as f:
+            f.write("# Ağ Monitörü kesinti kaydı — sekmeyle ayrılmış sütunlar:\n"
+                    "# başlangıç\tsüre (sn)\ttür\tbağlantı\tolaylar\tyorum\n")
+
+
+def append_outage(rec):
+    try:
+        append_outage_header()
+        with open(OUTAGE_LOG, "a", encoding="utf-8") as f:
+            clean = lambda x: str(x).replace("\t", " ").replace("\n", " ")  # noqa: E731
+            f.write("\t".join(clean(x) for x in (
+                datetime.fromtimestamp(rec["start"]).strftime("%Y-%m-%d %H:%M:%S"),
+                f"{rec['dur']:.0f}", rec["kind"], rec.get("context", ""),
+                " → ".join(rec.get("steps", [])), rec.get("hint", ""))) + "\n")
+    except OSError as e:
+        print(f"Kesinti kaydı yazılamadı: {e}", file=sys.stderr)
+
+
 class NetworkManagerInfo:
     """nmcli ile etkin bağlantı, DNS sunucuları ve Wi-Fi bilgisi (10 sn önbellekli)."""
 
@@ -395,8 +718,8 @@ class NetworkManagerInfo:
                     info["uuid"] = f[0]
                     break
             if info.get("uuid"):
-                for line in self._run("-t", "-f", "ipv4.ignore-auto-dns,ipv4.dns,ipv6.method",
-                                      "con", "show", info["uuid"]).splitlines():
+                for line in self._run("-t", "-f", "ipv4.ignore-auto-dns,ipv4.dns,ipv6.method,"
+                                      "connection.dns-over-tls", "con", "show", info["uuid"]).splitlines():
                     key, _, val = line.partition(":")
                     if key == "ipv4.ignore-auto-dns":
                         info["ignore_auto"] = val.strip() == "yes"
@@ -404,20 +727,52 @@ class NetworkManagerInfo:
                         info["manual_dns4"] = [x for x in val.replace(" ", ",").split(",") if x]
                     elif key == "ipv6.method":
                         info["ipv6_method"] = val.strip()
+                    elif key == "connection.dns-over-tls":
+                        # -1 varsayılan, 0 kapalı, 1 fırsatçı, 2 zorunlu (sürüme göre sayı ya da ad)
+                        info["dot"] = val.strip().split()[0] in ("2", "yes")
             if iface_type(iface) == "wifi":
-                for line in self._run("-t", "-f", "IN-USE,SSID,FREQ,RATE,SIGNAL", "dev", "wifi", "list",
-                                      "ifname", iface, "--rescan", "no").splitlines():
-                    f = self._split_t(line)
-                    if len(f) >= 5 and f[0] == "*":
-                        def num(x):
-                            try:
-                                return float(x.split()[0])
-                            except (IndexError, ValueError):
-                                return None
-                        info.update(ssid=f[1], freq=num(f[2]), rate=num(f[3]), signal=num(f[4]))
+                def num(x):
+                    try:
+                        return float(x.split()[0])
+                    except (IndexError, ValueError):
+                        return None
+                rows = [self._split_t(line) for line in self._run(
+                    "-t", "-f", "IN-USE,BSSID,SSID,FREQ,RATE,SIGNAL", "dev", "wifi", "list",
+                    "ifname", iface, "--rescan", "no").splitlines()]
+                rows = [f for f in rows if len(f) >= 6]
+                for f in rows:
+                    if f[0] == "*":
+                        info.update(bssid=f[1].lower(), ssid=f[2], freq=num(f[3]), rate=num(f[4]),
+                                    signal=num(f[5]))
                         break
+                # aynı adı yayınlayan tüm erişim noktaları (modem, genişletici / mesh)
+                if info.get("ssid"):
+                    info["aps"] = [(f[1].lower(), num(f[3]), num(f[5])) for f in rows if f[2] == info["ssid"]]
         self.cache = (iface, now, info)
         return info
+
+    def scan(self, iface):
+        """Taze Wi-Fi taraması (birkaç saniye sürer; arka planda çağır).
+        [(bssid, ssid, kanal, frekans, sinyal)]"""
+        def num(x):
+            try:
+                return int(x.split()[0])
+            except (IndexError, ValueError):
+                return None
+        # "--rescan yes" bazen tarama bitmeden döner (liste yarım): birkaç saniye sonra yeniden oku
+        # ve birleştir (aynı BSSID'de en güçlü sinyal kalır)
+        found = {}
+        for rescan in ("yes", "no"):
+            if rescan == "no":
+                time.sleep(5)
+            for line in self._run("-t", "-f", "BSSID,SSID,CHAN,FREQ,SIGNAL", "dev", "wifi", "list",
+                                  "ifname", iface, "--rescan", rescan, timeout=40).splitlines():
+                f = self._split_t(line)
+                if len(f) >= 5 and f[0]:
+                    r = (f[0].lower(), f[1], num(f[2]), num(f[3]), num(f[4]))
+                    if r[0] not in found or (r[4] or 0) > (found[r[0]][4] or 0):
+                        found[r[0]] = r
+        return list(found.values())
 
     def current_provider(self, info):
         if not info.get("uuid"):
@@ -495,6 +850,7 @@ class TrayApp:
     def __init__(self):
         self.cfg = load_config()
         os.makedirs(RUNTIME_DIR, exist_ok=True)
+        migrate_old_log()
         self._cleanup_icons()
 
         self.pinger = Pinger()
@@ -506,10 +862,26 @@ class TrayApp:
         self.dns_bench = {}              # sağlayıcı anahtarı -> ms ya da None
         self.dns_bench_t = 0.0
         self.dns_busy = False
+        self.dns_job = False             # DNS değişikliği uygulanıyor
         self.carrier_base = {}           # arayüz -> uygulama açıldığındaki carrier_changes
         self.inet_fail_run = 0
-        self.outage = None               # sürmekte olan kesinti: {"start": wall, "kind": ...}
-        self.outages = deque(maxlen=20)  # (başlangıç wall, süre sn, tür)
+        self.outage = None               # sürmekte olan kesinti (bkz. _track_outage)
+        # geçmiş kesintiler, en yenisi başta; kalıcı kayıttan (OUTAGE_LOG) yüklenir
+        self.outages = deque(load_outages(), maxlen=OUTAGE_KEEP)
+        self.armed = False               # ilk başarılı ölçümden (ve uykudan uyanınca) önce kesinti sayma
+        self.last_ok = None              # son başarılı ölçüm (kesinti anındaki bağlantı bilgisi için)
+        self.ok_carrier = {}             # son başarılı ölçümdeki ethernet carrier_changes
+        self.prev_clock = None           # (wall, monotonic): uykudan uyanmayı fark etmek için
+        self.gw_mac = self.cfg.get("modem_mac")  # modemin MAC adresi (internet çalışırkenki ağ geçidi)
+        # aynı Wi-Fi adını yayınlayan erişim noktaları: bssid -> frekans. Ayarlarda saklanır, çünkü
+        # NetworkManager'ın tarama önbelleği bir süre sonra yalnızca bağlı olunanı tutar.
+        self.known_aps = dict(self.cfg.get("known_aps") or {})
+        self.survey = None               # son Wi-Fi kanal taraması (wifi_survey)
+        self.survey_busy = False
+        self.survey_t = -STATUS_INTERVAL  # monotonic: son tarama başlangıcı
+        self.status_slot = int(time.time() // STATUS_INTERVAL)  # ilk durum satırı bir sonraki çeyrekte
+        self.period_outages = 0          # bu 15 dakikada başlayan kesinti sayısı
+        self.notified = {}               # uyarı türü -> son bildirim zamanı
         self.icon_seq = 0
         self.icon_files = []
         self._syncing = False
@@ -549,13 +921,20 @@ class TrayApp:
         self.mi_dns = item()
         sep()
         self.mi_link = item()
-        self.ln_link = Lines(m, 5)
+        self.ln_link = Lines(m, 8)
         sep()
         self.mi_proxy = item()
         sep()
         self.mi_outages = Gtk.MenuItem(label="Kesintiler")
         sub = Gtk.Menu()
-        self.ln_outages = Lines(sub, 20, indent=False)
+        self.ln_outages = Lines(sub, OUTAGE_MENU * 5 + 1, indent=False)
+        sub.append(Gtk.SeparatorMenuItem())
+        open_log = Gtk.MenuItem(label="Kayıt dosyasını aç (tüm kesintiler)")
+        open_log.connect("activate", self._on_open_log)
+        sub.append(open_log)
+        open_dir = Gtk.MenuItem(label="Kayıt klasörünü aç (kesintiler + 15 dakikalık durum)")
+        open_dir.connect("activate", lambda *_: subprocess.Popen(["xdg-open", LOG_DIR], start_new_session=True))
+        sub.append(open_dir)
         self.mi_outages.set_submenu(sub)
         m.append(self.mi_outages)
         sep()
@@ -574,6 +953,11 @@ class TrayApp:
                 r.set_no_show_all(True)
             sub.append(r)
             self.dns_radios[key] = r
+        sub.append(Gtk.SeparatorMenuItem())
+        self.mi_dot = Gtk.CheckMenuItem(label="Şifreli DNS (DNS-over-TLS)")
+        self.mi_dot.set_active(bool(self.cfg.get("dot")))
+        self.mi_dot.connect("toggled", self._on_dot)
+        sub.append(self.mi_dot)
         sub.append(Gtk.SeparatorMenuItem())
         bench = Gtk.MenuItem(label="DNS hızlarını şimdi ölç")
         bench.connect("activate", lambda *_: self._start_dns_bench())
@@ -648,6 +1032,11 @@ class TrayApp:
             save_config(self.cfg)
             self.wake_event.set()
 
+    def _on_open_log(self, *_):
+        if not os.path.exists(OUTAGE_LOG):
+            append_outage_header()
+        subprocess.Popen(["xdg-open", OUTAGE_LOG], start_new_session=True)
+
     def _on_notify(self, item):
         self.cfg["notify"] = item.get_active()
         save_config(self.cfg)
@@ -678,7 +1067,29 @@ class TrayApp:
         nm = self.last["nm"] if self.last else {}
         if self.nm.current_provider(nm) == key:
             return
+        if key == "auto" and self.cfg.get("dot"):
+            # ev modemi şifreli DNS desteklemez; tercih de kapansın ki sonra sessizce açılmasın
+            self.cfg["dot"] = False
+            save_config(self.cfg)
         self._set_dns(key)
+
+    def _on_dot(self, item):
+        if self._syncing:
+            return
+        want = item.get_active()
+        self.cfg["dot"] = want
+        save_config(self.cfg)
+        nm = self.last["nm"] if self.last else {}
+        cur = self.nm.current_provider(nm)
+        if cur == "custom":
+            self._notify("Şifreli DNS", "DNS elle ayarlanmış; önce menüden bir sağlayıcı seçin.")
+            self._sync_dns_radios(nm)
+            return
+        if want and cur in ("auto", None):
+            # Ev modemi şifreli DNS desteklemez: Cloudflare'e geç
+            self._set_dns("cloudflare")
+        elif cur:
+            self._set_dns(cur)
 
     # ── DNS değiştirme ──
     def _set_dns(self, key):
@@ -690,9 +1101,11 @@ class TrayApp:
             self._sync_dns_radios(nm)
             return
         _, name, v4, v6 = PROVIDERS[key]
+        dot = bool(self.cfg.get("dot")) and key != "auto"
+        self.dns_job = True
 
         def job():
-            args = ["con", "mod", uuid]
+            args = ["con", "mod", uuid, "connection.dns-over-tls", "yes" if dot else "-1"]
             if key == "auto":
                 args += ["ipv4.ignore-auto-dns", "no", "ipv4.dns", ""]
             else:
@@ -708,7 +1121,14 @@ class TrayApp:
                 ok2, _ = self._nmcli(["dev", "reapply", iface], timeout=30)
                 if not ok2:
                     ok, msg = self._nmcli(["con", "up", uuid], timeout=60)
-            GLib.idle_add(self._dns_done, ok, name, msg)
+            fallback = False
+            if ok and dot and not self._resolve_works():
+                # 853 portu engelliyse zorunlu şifreli DNS'te hiçbir ad çözülmez: şifresize dön
+                self._nmcli(["con", "mod", uuid, "connection.dns-over-tls", "-1"], timeout=30)
+                self._nmcli(["dev", "reapply", iface], timeout=30)
+                fallback = True
+            GLib.idle_add(self._dns_done, ok, name + (" (şifreli)" if dot and not fallback else ""),
+                          msg, fallback)
 
         threading.Thread(target=job, daemon=True).start()
 
@@ -719,8 +1139,27 @@ class TrayApp:
         except (OSError, subprocess.SubprocessError) as e:
             return False, str(e)
 
-    def _dns_done(self, ok, name, msg):
-        if ok:
+    @staticmethod
+    def _resolve_works():
+        """Sistem çözümleyicisi (önbelleksiz) gerçekten yanıt veriyor mu?"""
+        time.sleep(1)
+        for _ in range(3):
+            try:
+                r = subprocess.run(["resolvectl", "query", "--cache=no", "example.com"],
+                                   capture_output=True, text=True, timeout=10)
+                if r.returncode == 0:
+                    return True
+            except (OSError, subprocess.SubprocessError):
+                return True  # resolvectl yoksa doğrulama yapılamaz; değişikliği bozma
+            time.sleep(1)
+        return False
+
+    def _dns_done(self, ok, name, msg, fallback=False):
+        self.dns_job = False
+        if ok and fallback:
+            self._notify("Şifreli DNS bu ağda çalışmadı",
+                         f"{name} şifresiz kullanılıyor (853 portu engelli olabilir).")
+        elif ok:
             self._notify("DNS değiştirildi", f"Yeni DNS: {name}")
         else:
             self._notify("DNS değiştirilemedi", msg or "nmcli hata verdi")
@@ -729,18 +1168,25 @@ class TrayApp:
         return False
 
     def _sync_dns_radios(self, nm):
+        if self.dns_job:  # değişiklik sürerken eski durumu geri yansıtma
+            return
         cur = self.nm.current_provider(nm)
         self._syncing = True
         try:
             self.dns_radios["custom"].set_visible(cur == "custom")
             if cur in self.dns_radios and not self.dns_radios[cur].get_active():
                 self.dns_radios[cur].set_active(True)
+            # onay kutusu gerçek durumu gösterir (başka yerden değiştirilmiş olabilir)
+            if cur is not None and self.mi_dot.get_active() != bool(nm.get("dot")):
+                self.mi_dot.set_active(bool(nm.get("dot")))
         finally:
             self._syncing = False
         self.mi_dns_choice.set_sensitive(cur is not None)
         label = "DNS sunucusu"
         if cur and cur != "custom":
             label += ": " + PROVIDERS[cur][1].split(" (")[0]
+        if nm.get("dot"):
+            label += " (şifreli)"
         self.mi_dns_choice.set_label(label)
 
     # ── DNS karşılaştırma ──
@@ -814,6 +1260,7 @@ class TrayApp:
             "nm": nm,
             "eth": {e: eth_info(e) for e in ethernet_ifaces()},
             "ports": listening_ports(),
+            "gw_mac": gateway_mac(gw) if gw else None,
         }
         if self.tick % DNS_EVERY_N_TICKS == 1:
             servers = nm.get("dns4") or []
@@ -838,8 +1285,27 @@ class TrayApp:
             for e, info in s["eth"].items():
                 if info["carrier_changes"] is not None:
                     self.carrier_base.setdefault(e, info["carrier_changes"])
+            # Modemin MAC'i yalnızca internet çalışırken alınır: genişletici modemle bağlantısını
+            # kaybedince kendi DHCP'siyle kendini ağ geçidi yapıyor, o an modem sanılmasın.
+            if s["gw_mac"] and s["inet"] is not None and s["gw_mac"] != self.gw_mac:
+                self.gw_mac = s["gw_mac"]
+                self.cfg["modem_mac"] = self.gw_mac
+                save_config(self.cfg)
+            new = {b: f for b, f, _ in s["nm"].get("aps", []) if b not in self.known_aps}
+            if new:
+                self.known_aps.update(new)
+                self.cfg["known_aps"] = dict(list(self.known_aps.items())[-30:])
+                save_config(self.cfg)
+            # Uykudan uyanma: duvar saati ilerlemiş, monotonic saat (uykuda durur) ilerlememiş.
+            # Uyanınca Wi-Fi yeniden bağlanırken geçen süre kesinti sayılmasın.
+            if self.prev_clock and (s["wall"] - self.prev_clock[0]) - (t - self.prev_clock[1]) > 10:
+                if self.outage:
+                    self._end_outage(self.prev_clock[0], s, note="bilgisayar uyku moduna geçti")
+                self.armed = False
+            self.prev_clock = (s["wall"], t)
             self._track_outage(s)
             self.last = s
+            self._periodic(s)
             self._refresh(s)
             if time.monotonic() - self.dns_bench_t > DNS_BENCH_INTERVAL and self.dns_bench_t:
                 self._start_dns_bench()
@@ -851,25 +1317,231 @@ class TrayApp:
         if s["inet"] is None:
             self.inet_fail_run += 1
             # iki ardışık başarısız ölçüm = kesinti (tek kayıp paket kesinti sayılmaz)
-            if self.inet_fail_run == 2 and not self.outage:
+            if self.inet_fail_run == 2 and not self.outage and self.armed:
                 if not s["iface"]:
                     kind = "ağ bağlantısı yok"
                 elif s["gw"] and s["gw_rtt"] is None:
                     kind = "modeme ulaşılamadı"
                 else:
                     kind = "internet yok"
-                start = s["wall"] - self.cfg["interval"]
-                self.outage = {"start": start, "kind": kind}
+                ref = self.last_ok or s
+                self.outage = {"start": s["wall"] - self.cfg["interval"], "kind": kind,
+                               "context": self._context(ref), "iface": ref["iface"], "type": ref["type"],
+                               "bssid": ref["nm"].get("bssid"), "carrier": dict(self.ok_carrier)}
+                self.period_outages += 1
                 if self.cfg["notify"]:
                     self._notify("İnternet bağlantısı kesildi", kind.capitalize())
         else:
+            self.armed = True
             if self.outage:
-                dur = s["wall"] - self.outage["start"]
-                self.outages.appendleft((self.outage["start"], dur, self.outage["kind"]))
+                dur = self._end_outage(s["wall"], s)
                 if self.cfg["notify"]:
                     self._notify("İnternet bağlantısı geri geldi", f"Kesinti {fmt_dur(dur)} sürdü")
-                self.outage = None
             self.inet_fail_run = 0
+            self.last_ok = s
+            self.ok_carrier = {e: i["carrier_changes"] for e, i in s["eth"].items()
+                               if i["carrier_changes"] is not None}
+
+    def _ap_role(self, bssid):
+        """Erişim noktası modemin kendisi mi, genişletici / mesh noktası mı?"""
+        gk = device_key(self.gw_mac) if self.gw_mac else None
+        if not gk or not bssid:
+            return "erişim noktası"
+        if device_key(bssid) == gk:
+            return "modem"
+        if any(device_key(b) == gk for b in self.known_aps):
+            return "genişletici"   # modem de aynı adı yayınlıyor, bu başka bir cihaz
+        return "erişim noktası"
+
+    # ── 15 dakikalık durum kaydı ve Wi-Fi kanal taraması ──
+    def _periodic(self, s):
+        slot = int(s["wall"] // STATUS_INTERVAL)
+        wifi = s["type"] == "wifi" and bool(s["nm"].get("bssid")) and bool(self.nm.nmcli)
+        if slot != self.status_slot:
+            self.status_slot = slot
+            if wifi and not self.survey_busy:
+                self._start_survey(s, log=True)   # satır tarama bitince yazılır
+            else:
+                self._write_status(s)
+        elif (wifi and self.armed and not self.survey_busy
+              and time.monotonic() - self.survey_t > STATUS_INTERVAL):
+            self._start_survey(s, log=False)       # açılışta: menü için, kayda yazmadan
+
+    def _start_survey(self, s, log):
+        self.survey_busy = True
+        self.survey_t = time.monotonic()
+        iface = s["iface"]
+        own = list(self.known_aps) + ([self.gw_mac] if self.gw_mac else [])
+
+        def job():
+            rows = []
+            try:
+                rows = self.nm.scan(iface)
+            except Exception:
+                traceback.print_exc()
+            GLib.idle_add(self._survey_done, rows, own, log)
+        threading.Thread(target=job, daemon=True).start()
+
+    def _survey_done(self, rows, own, log):
+        self.survey_busy = False
+        try:
+            nm = self.last["nm"] if self.last else {}
+            if rows and nm.get("bssid"):
+                prev, self.survey = self.survey, wifi_survey(rows, own, nm.get("ssid"), nm["bssid"], nm.get("freq"))
+                self._survey_notify(self.survey, prev)
+            if log and self.last:
+                self._write_status(self.last)
+            if self.last:
+                self._refresh(self.last)
+        except Exception:
+            traceback.print_exc()
+        return False
+
+    def _fresh_survey(self, s, max_age=2 * STATUS_INTERVAL + 60):
+        sv = self.survey
+        if (not sv or time.time() - sv["t"] > max_age or s["type"] != "wifi"
+                or sv["band"] != band_name(s["nm"].get("freq"))):
+            return None
+        return sv
+
+    def _may_notify(self, kind):
+        if not self.cfg["notify"] or time.time() - self.notified.get(kind, 0) < NOTIFY_GAP:
+            return False
+        self.notified[kind] = time.time()
+        return True
+
+    def _own_text(self, sv):
+        """Kendi cihazlarımızın bu banttaki kanalları, örn. 'modem 1, genişletici 2'."""
+        by_role = {}
+        for b, ch in sv["own"].items():
+            by_role.setdefault(self._ap_role(b), set()).add(ch)
+        return ", ".join(f"{r} {'/'.join(map(str, sorted(c)))}" for r, c in sorted(by_role.items()))
+
+    def _survey_notify(self, sv, prev):
+        if sv["clash"] and self._may_notify("clash"):
+            self._notify("Modem ve genişletici yan yana kanallarda",
+                         f"{sv['band']}: {self._own_text(sv)}. Birbirlerine parazit yapıyorlar; "
+                         "ikisini aynı kanala alın.")
+        was = prev and prev["band"] == sv["band"] and prev["level"] == "kalabalık"
+        if sv["level"] == "kalabalık" and not was and self._may_notify("crowded"):
+            top = ", ".join(f"{r[1] or '(gizli ağ)'} %{r[4]}" for r in sv["strong"][:3])
+            self._notify("Wi-Fi kanalı kalabalık",
+                         f"{sv['band']} kanal {sv['chan']}: {len(sv['strong'])} güçlü komşu ağ ({top}). "
+                         "Hız düşebilir, gecikme dalgalanabilir.")
+
+    def _survey_lines(self, sv):
+        n = len(sv["neighbors"])
+        head = f"Kanal {sv['chan']} ({sv['band']}) · {sv['level']}: "
+        if n:
+            head += (f"{n} komşu ağ çakışıyor, {len(sv['strong'])} tanesi güçlü"
+                     f" (en güçlüsü %{sv['neighbors'][0][4]})")
+        else:
+            head += "çakışan komşu ağ yok"
+        lines = [head + f" · tarama {datetime.fromtimestamp(sv['t']):%H:%M}"]
+        if sv["clash"]:
+            lines.append(f"⚠ Modem ve genişletici yan yana kanallarda ({self._own_text(sv)}): "
+                         "aynı kanala alın")
+        return lines
+
+    def _write_status(self, s):
+        t = s["t"]
+        inet = summarize(self.s_inet.window(t, STATUS_INTERVAL))
+        gw = summarize(self.s_gw.window(t, STATUS_INTERVAL)) if s["gw"] else None
+        conn = self._context(s)
+        if s["type"] == "ethernet":
+            e = s["eth"].get(s["iface"], {})
+            base = self.carrier_base.get(s["iface"])
+            flaps = ((e["carrier_changes"] - base + 1) // 2
+                     if base is not None and e.get("carrier_changes") is not None else 0)
+            conn += (f" · {e.get('duplex') or '?'} · kablo kopması {flaps} · hatalı paket "
+                     f"{e.get('rx_errors', 0) + e.get('tx_errors', 0)} · CRC {e.get('rx_crc_errors', 0)}")
+        inet_txt = (f"{fmt_ms(inet['avg'])} / {fmt_ms(inet['worst'])} / %{inet['loss']:.1f} / "
+                    f"{fmt_ms(inet['jitter'])}" if inet else "—")
+        gw_txt = f"{fmt_ms(gw['avg'])} / %{gw['loss']:.1f}" if gw else "—"
+        outs = str(self.period_outages) + (" (sürüyor)" if self.outage else "")
+        self.period_outages = 0
+        sv = self._fresh_survey(s, max_age=10 * 60)
+        if sv:
+            chan_txt = self._survey_lines(sv)[0].rsplit(" · tarama", 1)[0]
+            if sv["best"] and sv["best"] != sv["chan"]:
+                chan_txt += f" · en sakin 2.4 GHz kanalı {sv['best']}"
+            own = {}
+            for b, ssid, ch, f, _ in sv["rows"]:
+                if ssid and ssid == s["nm"].get("ssid"):
+                    own.setdefault(self._ap_role(b), {})[band_name(f)] = ch
+            own_txt = " · ".join(f"{r} " + " ".join(f"{bd}:{ch}" for bd, ch in sorted(v.items()))
+                                 for r, v in sorted(own.items()))
+            if sv["clash"]:
+                own_txt += " · ⚠ yan yana kanal"
+            nb_txt = ", ".join(f"{r[1] or '(gizli)'} k{r[2]} %{r[4]}" for r in sv["neighbors"][:5]) or "—"
+        else:
+            chan_txt = own_txt = nb_txt = "—"
+        append_status([datetime.fromtimestamp(s["wall"]).strftime("%Y-%m-%d %H:%M"), conn, inet_txt,
+                       gw_txt, outs, chan_txt, own_txt, nb_txt])
+
+    def _context(self, s):
+        """Kesinti anındaki bağlantının kısa tarifi (kayıt için)."""
+        if not s["iface"]:
+            return "bağlantı yok"
+        nm = s["nm"]
+        if s["type"] == "wifi":
+            parts = [f"Wi-Fi “{nm.get('ssid', '?')}”"]
+            if nm.get("bssid"):
+                parts.append(f"{self._ap_role(nm['bssid'])} {nm['bssid'].upper()}")
+            if nm.get("freq"):
+                parts.append(f"{band_name(nm['freq'])} kanal {freq_channel(nm['freq'])}")
+            if nm.get("signal") is not None:
+                parts.append(f"sinyal %{nm['signal']:.0f}")
+            return " · ".join(parts)
+        if s["type"] == "ethernet":
+            e = s["eth"].get(s["iface"], {})
+            return f"Ethernet {s['iface']}" + (f" · {e['speed']} Mbit/s" if e.get("speed") else "")
+        return f"{s['iface']} (sanal / VPN)"
+
+    def _end_outage(self, end, s, note=""):
+        """Kesintiyi kapat, kayda ekle; Wi-Fi'de günlükten kopma nedenini arka planda bul."""
+        o, self.outage = self.outage, None
+        rec = {"start": o["start"], "dur": max(0.0, end - o["start"]), "kind": o["kind"],
+               "context": o["context"], "steps": [], "hint": note}
+        for e, base in o["carrier"].items():
+            cur = s["eth"].get(e, {}).get("carrier_changes")
+            n = (cur - base + 1) // 2 if cur is not None else 0
+            if n > 0:
+                rec["steps"].append(f"ethernet bağlantısı ({e}) {n} kez koptu: kablo çıktı ya da modem "
+                                    "yeniden başladı")
+        self.outages.appendleft(rec)
+        if o["type"] == "wifi" and not note:
+            def job():
+                ev = wifi_events(o["iface"], o["start"] - 2 * self.cfg["interval"] - 5, end + 2)
+                GLib.idle_add(self._outage_analyzed, rec, o, ev)
+            threading.Thread(target=job, daemon=True).start()
+        else:
+            append_outage(rec)
+        return rec["dur"]
+
+    def _outage_analyzed(self, rec, o, ev):
+        try:
+            role = self._ap_role(o["bssid"])
+            if ev is not None:
+                steps, first_disc = describe_wifi(ev[0], {**self.known_aps, **ev[1]}, o["start"], self._ap_role)
+                rec["steps"] = steps + rec["steps"]
+                if first_disc is not None:
+                    role = self._ap_role(next(b for t, k, b, *_ in ev[0] if k == "disc"))
+                behind = ("genişleticinin modemle bağlantısı kopmuş olabilir" if role == "genişletici" else
+                          "modem takılmış ya da yeniden başlamış olabilir" if role == "modem" else
+                          "erişim noktası ile modem arasındaki bağlantı kopmuş olabilir")
+                if o["kind"] == "modeme ulaşılamadı":
+                    if first_disc is None:
+                        rec["hint"] = "Wi-Fi bağlı kaldı ama modem yanıt vermedi: " + behind
+                    elif first_disc - o["start"] > 1.5:
+                        rec["hint"] = (f"Bağlantı, Wi-Fi kopmadan {first_disc - o['start']:.0f} sn önce gitti: "
+                                       + behind)
+                if not rec["hint"] and "sinyal kayboldu" in steps:
+                    rec["hint"] = "Wi-Fi sinyali kayboldu: uzaklık, duvar ya da parazit"
+        except Exception:
+            traceback.print_exc()
+        append_outage(rec)
+        return False
 
     def _diagnose(self, s, inet, gw):
         """Durum satırları: (başlık, açıklama...)"""
@@ -888,8 +1560,12 @@ class TrayApp:
             return ["✖  Ağ bağlantısı yok", "Bilgisayar hiçbir ağa bağlı değil"]
         if recent_down:
             if s["gw"] and gw_answers and gw_recent and all(v is None for v in gw_recent[-2:]):
-                where = "Kablo, Wi-Fi ya da modem sorunu" if s["type"] != "ethernet" else \
-                        "Kablo ya da modem sorunu (modemi yeniden başlatmayı deneyin)"
+                if s["type"] == "ethernet":
+                    where = "Kablo ya da modem sorunu (modemi yeniden başlatmayı deneyin)"
+                elif self._ap_role(s["nm"].get("bssid")) == "genişletici":
+                    where = "Genişletici ya da modem sorunu (genişleticinin modemle bağlantısı?)"
+                else:
+                    where = "Kablo, Wi-Fi ya da modem sorunu"
                 return ["✖  Modeme ulaşılamıyor", where]
             return ["✖  Modem çalışıyor ama internete çıkılamıyor",
                     "Sorun modemin internet bağlantısında ya da servis sağlayıcıda"]
@@ -957,7 +1633,8 @@ class TrayApp:
             server, ms = self.dns_last
             prov = self.nm.current_provider(nm)
             who = "otomatik" if prov == "auto" else (PROVIDERS[prov][1].split(" (")[0] if prov in PROVIDERS else "elle")
-            self.mi_dns.set_label(f"DNS ({server}, {who})  " + (fmt_ms(ms) if ms is not None else "yanıt vermiyor"))
+            enc = ", şifreli" if nm.get("dot") else ""
+            self.mi_dns.set_label(f"DNS ({server}, {who}{enc})  " + (fmt_ms(ms) if ms is not None else "yanıt vermiyor"))
         else:
             self.mi_dns.set_label("DNS  ölçülüyor…")
 
@@ -1003,8 +1680,22 @@ class TrayApp:
                 parts.append(f"sinyal %{nm['signal']:.0f}")
             self.mi_link.set_label(" · ".join(parts))
             lines.append(f"Arayüz {s['iface']} · IP {s['ip'] or '—'}")
+            if nm.get("bssid"):
+                ap_line = f"Bağlı cihaz: {self._ap_role(nm['bssid'])} ({nm['bssid'].upper()})"
+                cur_key, others = device_key(nm["bssid"]), {}
+                for b, _, sig in nm.get("aps", []):
+                    k = device_key(b)
+                    if k != cur_key and sig is not None and sig > others.get(k, ("", -1))[1]:
+                        others[k] = (self._ap_role(b), sig)
+                if others:
+                    ap_line += " · " + ", ".join(f"{r} sinyali %{sig:.0f}" for r, sig in
+                                                 sorted(others.values(), key=lambda x: -x[1])[:2])
+                lines.append(ap_line)
+            sv = self._fresh_survey(s)
+            if sv:
+                lines += self._survey_lines(sv)
             if nm.get("signal") is not None and nm["signal"] < 40:
-                lines.append("⚠ Sinyal zayıf: modeme yaklaşın ya da 5 GHz ağı deneyin")
+                lines.append("⚠ Sinyal zayıf: modeme / genişleticiye yaklaşın ya da 5 GHz ağı deneyin")
             plugged = [e for e, i in s["eth"].items() if i["carrier"]]
             if plugged:
                 lines.append(f"Not: ethernet ({plugged[0]}) takılı ama kullanılmıyor")
@@ -1019,16 +1710,20 @@ class TrayApp:
 
         # Kesintiler
         today = datetime.now().date()
-        n_today = sum(1 for st, _, _ in self.outages if datetime.fromtimestamp(st).date() == today)
+        n_today = sum(1 for o in self.outages if datetime.fromtimestamp(o["start"]).date() == today)
         ongoing = self.outage is not None
         self.mi_outages.set_label(f"Kesintiler: bugün {n_today + (1 if ongoing else 0)}"
                                   + (" (şu an kesinti var)" if ongoing else ""))
         rows = []
         if ongoing:
             rows.append(f"{datetime.fromtimestamp(self.outage['start']):%H:%M:%S}  sürüyor · {self.outage['kind']}")
-        for st, dur, kind in self.outages:
-            rows.append(f"{datetime.fromtimestamp(st):%d.%m %H:%M:%S}  {fmt_dur(dur)} · {kind}")
-        self.ln_outages.set(rows or ["Uygulama açıldığından beri kesinti yok"])
+        for o in list(self.outages)[:OUTAGE_MENU]:
+            rows.append(f"{datetime.fromtimestamp(o['start']):%d.%m %H:%M:%S}  {fmt_dur(o['dur'])} · {o['kind']}")
+            detail = wrap_steps(o["steps"]) if o["steps"] else ([o["context"]] if o["context"] else [])
+            if o["hint"]:
+                detail.append("ⓘ " + o["hint"])
+            rows += ["        " + x for x in detail[:4]]
+        self.ln_outages.set(rows or ["Kayıtlı kesinti yok"])
 
         self._sync_dns_radios(nm)
         self._update_dns_labels()
@@ -1108,6 +1803,11 @@ class TrayApp:
                     pass
 
     def quit(self):
+        if self.outage:   # sürmekte olan kesinti kayıtta kalsın
+            o = self.outage
+            append_outage({"start": o["start"], "dur": time.time() - o["start"], "kind": o["kind"],
+                           "context": o["context"], "steps": [], "hint": "uygulama kapatılırken sürüyordu"})
+            self.outage = None
         self.stop_event.set()
         self.wake_event.set()
         Gtk.main_quit()

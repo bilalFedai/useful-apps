@@ -13,10 +13,23 @@ Ubuntu GNOME paneline ağ kalitesi göstergesi ve hızlı DNS değiştirici. Tek
 - İnternet: anlık gecikme, titreşim (jitter), paket kaybı; seçili sürenin ortalaması ve en kötüsü
 - Modem ve DNS yanıt süreleri
 - **Ethernet:** bağlantı hızı (Mbit/s), tam/yarım çift yönlü, uygulama açıkken kablo kopmaları, hatalı / bozuk (CRC) / düşen paketler; 1000 Mbit/s altı hızda kablo uyarısı
-- **Wi-Fi:** ağ adı, bant (2.4/5/6 GHz), bağlantı hızı, sinyal
+- **Wi-Fi:** ağ adı, bant (2.4/5/6 GHz), bağlantı hızı, sinyal; **bağlı olunan cihaz** (modem mi,
+  genişletici / mesh noktası mı) ve diğer cihazın sinyali
+- **Kanal kalabalığı** (15 dakikada bir Wi-Fi taraması): `Kanal 2 (2.4 GHz) · orta: 5 komşu ağ
+  çakışıyor, 1 tanesi güçlü`. Kanal güçlü komşularla kalabalıklaşınca ve modem ile genişletici
+  yan yana kanallara düşünce (örn. 1 ve 2; birbirine parazit yapar) bildirim verir (6 saatte en fazla bir)
 - Opera VPN ve Tor proxy'lerinin açık/kapalı durumu
-- Kesinti geçmişi (başlangıç, süre, tür) ve kesinti/geri gelme bildirimleri
+- **Kesinti geçmişi** (başlangıç, süre, tür) ve kesinti/geri gelme bildirimleri. Kesintiler kalıcı
+  olarak `kayit/kesintiler.log` dosyasına yazılır (menüden "Kayıt dosyasını aç").
+  Her kesintiye nedeni eklenir:
+  - Wi-Fi: sistem günlüğünden kopma olayları, örn. `genişletici 2.4 GHz bağlantıyı kesti (neden
+    belirtilmedi) → bağlandı: genişletici 5 GHz → …`, ve yorum: "Bağlantı, Wi-Fi kopmadan 4 sn önce
+    gitti: genişleticinin modemle bağlantısı kopmuş olabilir" / "Wi-Fi bağlı kaldı ama modem yanıt
+    vermedi" / "Wi-Fi sinyali kayboldu"
+  - Ethernet: "ethernet bağlantısı koptu: kablo çıktı ya da modem yeniden başladı"
+  - Uygulama açılırken ve bilgisayar uykudan uyanırken bağlantının kurulması kesinti sayılmaz
 - **DNS sunucusu:** Otomatik (ev modemi) / Cloudflare / Google / Quad9 / AdGuard; her birinin ölçülen yanıt süresi, en hızlısı ★ ile işaretli
+- **Şifreli DNS (DNS-over-TLS):** DNS sorguları şifreli gider; servis sağlayıcı okuyamaz ve değiştiremez (DNS ile yapılan erişim engellerini de aşar). Ev modemi desteklemediği için Otomatik'teyken açılırsa Cloudflare'e geçer. Ağ şifreli DNS'i (port 853) engelliyorsa otomatik olarak şifresize döner ve bildirir
 - Grafik süresi (1 dk – 1 sa), ölçüm aralığı, oturum açılışında başlatma
 
 ## Kurulum (Ubuntu 22.04 / 24.04)
@@ -30,5 +43,23 @@ Menüden **Oturum açılışında başlat** işaretlenince `~/.config/autostart/
 
 DNS değişikliği NetworkManager üzerinden yapılır (`nmcli con mod` + `nmcli dev reapply`); bağlantı kopmaz.
 Kullanıcı `sudo` grubundaysa Ubuntu şifre sormaz. "Otomatik" seçeneği modemin verdiği DNS'e geri döner.
+Şifreli DNS, bağlantının `connection.dns-over-tls` ayarıyla systemd-resolved'a uygulanır; kontrol için:
+`resolvectl status` → `Protocols:` satırında `+DNSOverTLS`.
 
 Ayarlar: `~/.config/netmon-tray/config.json`.
+
+Kayıtlar uygulama klasöründeki `kayit/` altında; git'e girmez (`.gitignore`), her bilgisayarda ayrı
+tutulur. Klasöre yazılamıyorsa `~/.local/state/netmon-tray/` kullanılır. İki dosya var, ikisi de
+sekmeyle ayrılmış:
+- `kesintiler.log`: her kesinti, olduğu anda (başlangıç, süre, tür, bağlantı, olaylar, yorum)
+- `durum.log`: her saatin :00, :15, :30 ve :45'inde bir satır. Satırda bağlantı (cihaz, bant,
+  kanal, sinyal; ethernet'te hız, kablo kopması, hatalı paket), son 15 dakikanın internet ve modem
+  gecikmesi / kaybı, o aradaki kesinti sayısı, kanal durumu (en sakin 2.4 GHz kanalı dahil), modem
+  ile genişleticinin kanalları ve çakışan komşu ağlar yer alır. Dosya 1 GB'ı geçince (günde ~40 KB, yani pratikte hiç) eski yarısı silinir.
+
+Wi-Fi taraması 15 dakikada bir birkaç saniye sürer; bu sırada gecikmede kısa bir sıçrama
+görülebilir.
+
+Wi-Fi kopma nedenleri sistem günlüğünden (`journalctl`) okunur; kullanıcının `adm` grubunda olması
+gerekir (Ubuntu'da kurulumda oluşturulan kullanıcı zaten bu gruptadır). Değilse kesintiler yine
+kaydedilir, yalnızca Wi-Fi olayları eklenmez.

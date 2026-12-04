@@ -1,2 +1,5 @@
 __pycache__/
 *.pyc
+
+# netmon-tray kayıtları (her bilgisayarda ayrı, git dışında)
+netmon-tray/kayit/

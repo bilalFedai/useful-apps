@@ -25,6 +25,30 @@ eşikler `GW_LIMITS["ethernet"]` (5 / 20 ms).
 Wi-Fi kartı da varsa ve ethernet etkin bağlantıysa, varsayılan rota ethernet'ten geçer ve uygulama
 onu gösterir. Wi-Fi'deyken ethernet kablosu takılıysa menüde "ethernet takılı ama kullanılmıyor" notu çıkar.
 
+## "Kayda bak" — ağ kayıtlarını inceleme
+
+Kullanıcı birkaç günde bir "kayda bak" diyecek; ajanın bu kayıtları okuyup yorumlaması bekleniyor.
+Kayıtlar `netmon-tray/kayit/` klasöründe; git'te yok, yalnızca o bilgisayarda var:
+- `kesintiler.log`: her kesinti, olduğu anda yazılır.
+- `durum.log`: 15 dakikada bir özet satırı.
+
+Bakılacaklar:
+- Yeni "genişletici … bağlantıyı kesti" ya da "Bağlantı, Wi-Fi kopmadan N sn önce gitti" kesintileri.
+  Bunlar genişleticinin modemle bağlantısının koptuğunu gösterir.
+- `durum.log`'da kesinti sütunu, kayıp ve titreşim artışı.
+- Kanal durumunun "kalabalık" olduğu saatler.
+- "yan yana kanal" uyarısı.
+- Kendi cihazların kanallarının değişip değişmediği.
+
+Kullanıcı kaynaklı satırların yorum sütununda "kopma kullanıcıdan" yazar; bunları sayma. Uyku moduna
+geçiş zaten kesinti sayılmıyor.
+
+05.12.2026 01:00 sonrası temiz dönem: 5 GHz 160 → 80 MHz yapıldı, 2.4 GHz modem ve genişletici
+kanal 2. O tarihten sonra genişletici kopması çıkmazsa sorun 160 MHz / DFS idi. Çıkarsa sıradaki
+adımlar:
+1. Genişleticide EasyMesh'i kapatmak.
+2. Genişleticiye kablo çekmek (~10 m, yassı Cat6 kablo) ya da powerline adaptör kullanmak.
+
 ## Nasıl çalışıyor
 
 - Ping: `Pinger`, yetkisiz ICMP datagram soketi (`SOCK_DGRAM, IPPROTO_ICMP`). Ubuntu'da
@@ -33,13 +57,86 @@ onu gösterir. Wi-Fi'deyken ethernet kablosu takılıysa menüde "ethernet takı
   engellese bile yanlış "internet yok" alarmı olmasın diye).
 - Bazı modemler ping'e yanıt vermez; o durumda modem satırı "ping'e yanıt vermiyor" der ve tanı
   internet ölçümüne göre yapılır.
-- Kesinti = art arda 2 başarısız internet ölçümü.
+- Kesinti = art arda 2 başarısız internet ölçümü. İlk başarılı ölçümden önce (oturum açılışı) ve
+  uykudan uyandıktan sonra (duvar saati monotonic saatten >10 sn fazla ilerlemişse) ilk başarılı
+  ölçüme kadar kesinti sayılmaz.
+- Kayıt klasörü `LOG_DIR` = uygulama klasöründeki `kayit/`. Kökteki `.gitignore` bunu dışarıda
+  tutuyor. Klasöre yazılamazsa `~/.local/state/netmon-tray` kullanılır. Eski konumdaki
+  `kesintiler.log` açılışta buraya taşınır (`migrate_old_log`).
+- Kesinti kaydı: `kayit/kesintiler.log`, sekmeyle ayrılmış (`append_outage` / `load_outages`).
+  Açılışta son 50'si yüklenir, menüde 10'u gösterilir. Dosya hiç budanmıyor (satır başına ~300 bayt).
+- Durum kaydı `kayit/durum.log` (`_periodic` → `_write_status`): her çeyrek saat dilimi değişince
+  bir satır yazılır, ayrı bir zamanlayıcı ya da cron yok, ölçüm döngüsü tetikliyor. Wi-Fi'de satır
+  taramadan sonra yazılır. Tarama: `NetworkManagerInfo.scan()` arka planda `--rescan yes`, ardından
+  5 sn sonra `--rescan no` ile ikinci okuma yapar ve sonuçları birleştirir; ilk okuma bazen yarım
+  dönüyor (8/19 ağ görüldü). Tarama 15 dakikada bir, açılışta da bir kez (kayda yazmadan) yapılır.
+- Kanal analizi `wifi_survey()`:
+  - Çakışma: 2.4 GHz'te |fark| ≤ 3; 5 GHz'te aynı 80 MHz blok, `(ch-36)//16`.
+  - Kendi cihaz: aynı SSID ya da `same_device()`. Bu eşleşme gevşektir (2-3. ve 5. bayt), modemin
+    gizli mesh ağı c2:2e:5f:9d:15:39'u yakalamak için.
+  - Güçlü komşu: sinyal ≥ %40. Seviye: 0 güçlü komşu sakin, 1–2 orta, ≥ 3 kalabalık.
+  - `clash`: kendi 2.4 GHz cihazlarımız farklı ama çakışan kanallarda.
+  - `best`: 1–11 arasında ağırlıklı skoru en düşük kanal; yalnızca kayda yazılır, menüde gösterilmez.
+  - Bildirimler (`_may_notify`) türe göre en fazla 6 saatte bir gelir.
+- Modem MAC'i (`gw_mac`, ayarlarda `modem_mac`) yalnızca internet çalışırken güncellenir. Nedeni:
+  genişletici modemle bağlantısını kaybedince kendi DHCP'siyle kendini ağ geçidi yapıyor. Bu durumda
+  modem "genişletici" diye yazılıyordu (05.12 00:32 kaydında görüldü, elle düzeltildi).
+- Kopma nedeni: Wi-Fi'de kesinti bitince `wifi_events()` arka planda `journalctl -o json -t
+  wpa_supplicant -t kernel` ile kesinti aralığını okur (`CTRL-EVENT-DISCONNECTED bssid= reason=`,
+  `CTRL-EVENT-CONNECTED`, `Trying to associate with … freq=`, `BEACON-LOSS`, kernel `Connection to AP
+  … lost`); `describe_wifi()` adımlara çevirir. Wi-Fi kopmadan >1.5 sn önce modem ping'i gittiyse
+  "arkadaki bağlantı koptu" yorumu yapılır. Ethernet'te `carrier_changes` farkı (son başarılı
+  ölçümden bitişe). Günlük okunamazsa (`adm` grubu yok) yalnızca olaylar eksik kalır.
+- Modem / genişletici ayrımı (`_ap_role`, `device_key`): ağ geçidinin MAC'i (`/proc/net/arp`) ile
+  BSSID'nin 2–5. baytları aynıysa (ilk baytın yerel-yönetilen bitleri yok sayılır) "modem"; modem
+  aynı Wi-Fi adını yayınlıyorsa diğer cihazlar "genişletici", değilse "erişim noktası". Laptopta
+  doğrulandı: modem `c0:2e:5f:fd:15:38` (LAN) / `:39` / `:3a`, TP-Link RE715X genişletici (EasyMesh)
+  `18:69:45:8f:7d:f8/f9` + gizli mesh ağı `1e:69:45:…`. Görülen BSSID'ler ayarlarda `known_aps`
+  olarak saklanır, çünkü NetworkManager'ın tarama önbelleği bir süre sonra yalnızca bağlı olunan
+  erişim noktasını tutuyor; ayrıca 15 dakikalık kanal taraması (`scan()`) listeyi tazeliyor.
+  Kullanıcının evinde Wi-Fi mesh: laptop genelde genişleticiye bağlı. 04.12.2026 23:37'deki kesinti
+  genişleticinin modemle bağlantısının kopmasıydı (önce ping gitti, 4 sn sonra genişletici iki bantta
+  da attı). Modemin (Zyxel EX3501-T1, Türk Telekom; arayüz http://192.168.1.1) günlüğü doğruladı: 23:37:17'de laptop ile aynı anda iPhone da
+  yeniden IP almış, 23:37:27'de genişletici (RE715X, 18:69:45:8f:7d:fa) modemden yeniden IP almış.
+  Laptopun arada aldığı 192.168.1.200 modemin DHCP kaydında yok, büyük olasılıkla genişleticinin
+  kendisi vermiş. Modem günlüğündeki "BandSteering … 11v Reject(7)" satırları telefonlar için,
+  laptopla ilgisi yok. Modemde 5 GHz "Oto" kanal 44 / 160 MHz idi: 160 MHz 36–64'ü kaplar, 52–64
+  radar (DFS) kanalı → radar algılanınca radyo yeniden başlar, mesh bağlantısı kopabilir. Kullanıcıya
+  5 GHz 36–48 sabit + 80 MHz, 2.4 GHz 1/6/11 sabit + 20 MHz önerildi (05.12.2026).
+  Modemin EasyMesh sayfası: genişletici modemin gizli 5 GHz mesh ağına (C2:2E:5F:9D:15:39) -48 dBm,
+  2401 Mbit/s (160 MHz) ile bağlı → sinyal sorun değil; "Acente Tablosu" boş (genişletici mesh
+  üyesi olarak görünmüyor, farklı marka). 00:12'deki kopma kullanıcının modem ayarı kaydetmesindendi (aynı desen: genişletici attı,
+  00:12:30 modemden yeniden IP aldı); modem günlüğünde "DHCPNAK 192.168.1.201 … wrong server-ID" → genişletici
+  bağlantı yokken kendi DHCP'siyle .200/.201 dağıtıyor (doğrulandı).
+  Modemde 2.4 GHz 20 MHz yapılınca genişletici 40 MHz'te kaldı → ayarlar mesh ile genişleticiye
+  aktarılmıyor, genişleticinin kendi ayarından değiştirilmeli.
+  05.12.2026 ekran görüntüsüyle doğrulandı: modem 5 GHz kanal 44 / 80 MHz (DFS'den çıktı), 2.4 GHz
+  kanal 2 / 20 MHz. Kullanıcı genişleticinin web arayüzü şifresini unuttu. Laptop taramasında 2.4
+  GHz'te kanal 1 boş; kanal 2'de bir komşu ağ, 3 ve 5'te ise birer komşu ağ var. Modem 2.4'ü kanal 1
+  yapınca genişletici 2'de kaldı, yeniden başlatınca da 2'yi seçti (5 GHz'i açılışta önce 36, modeme
+  bağlanınca 44) → genişleticinin 2.4 kanalı modemi izlemiyor; kullanıcıya modemi 2'ye geri alması
+  önerildi (aynı kanal > komşu kanal).
+  Modemin "security.log"u (Güvenlik → saldırı kaydı) yanlış alarm dolu, kopmalarla ilgisi yok:
+  - "PING OF DEATH": 192.168.1.113 (C0:A8:10:6F:EB:8B, modeme Wi-Fi ile bağlı bir telefon/cihaz)
+    artan TTL'li küçük ICMP ile yol yoklaması yapıyor.
+  - "UDP PORT SCAN" / "UDP_FLOODING": Meta (57.144.x, 157.240.x) ve Google QUIC'in geç gelen
+    paketleri, ayrıca UDP 4500 IPsec NAT-T.
+  - WAN adresi 100.111.91.58 → servis sağlayıcıda CGNAT var, genel IP yok (dışarıdan port
+    yönlendirme çalışmaz).
 - DNS: `dns_query_ms()` sunucuya doğrudan UDP A sorgusu gönderir (systemd-resolved önbelleğini
   atlar). Etkin DNS her 5 ölçümde bir ölçülür; sağlayıcı karşılaştırması 15 dk'da bir ve menüden.
 - DNS değiştirme: `nmcli con mod <uuid> ipv4.ignore-auto-dns yes ipv4.dns ...` (+ ipv6, yöntem
   auto/dhcp/manual ise), sonra `nmcli dev reapply <if>`, olmazsa `nmcli con up`. Polkit kuralı
   (`/usr/share/polkit-1/rules.d/org.freedesktop.NetworkManager.rules`) sudo/netdev grubuna şifresiz
   izin veriyor. 22.04'te iki yönde (Cloudflare ↔ Otomatik) test edildi.
+- Şifreli DNS: `connection.dns-over-tls yes` (zorunlu) + `-1` (varsayılan, kapalı). NM 1.36
+  sunucu adı (`1.1.1.1#cloudflare-dns.com`) iletemiyor; systemd-resolved sertifikayı IP'ye göre
+  doğruluyor; dört sağlayıcının sertifikasında IP SAN var (`openssl s_client -verify_ip` ile
+  doğrulandı). Modem (Otomatik) DoT desteklemez → Otomatik'te kapalı, o sırada açılırsa Cloudflare'e
+  geçilir. Uyguladıktan sonra `resolvectl query --cache=no example.com` çalışmazsa (853 engelli)
+  şifresize dönülür — bu geri dönüş yolu gerçek engelle TEST EDİLMEDİ. 22.04'te Otomatik → şifreli
+  Cloudflare → şifreli Google → Otomatik zinciri test edildi. Türkiye'de servis sağlayıcı DNS ile
+  engelliyor (modem DNS'i engelli sitelere `195.175.254.2` döndürüyor); şifreli DNS bunu aşıyor.
 - Opera VPN / Tor durumu: `/proc/net/tcp*` içinde 18080 / 9050 portları dinleniyor mu.
 - Simge: sysmon-tray'deki gibi her güncellemede yeni dosya adıyla PNG (GNOME yolu önbellekliyor).
 - `_sanitize_snap_env()`: snap VS Code terminalinden başlatınca çökmeyi önler, kaldırma.
