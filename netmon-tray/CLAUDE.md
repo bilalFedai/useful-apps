@@ -37,6 +37,9 @@ Kayıtlar `netmon-tray/kayit/` klasöründe; git'te yok, yalnızca o bilgisayard
   modemin / genişleticinin bulunduğu yerde komşu sinyalleri farklı olabilir. Ayrıca genişleticinin
   2.4 kanalı modemi izlemiyor (genişletici arayüz şifresi unutulmuş), bu yüzden 2.4 kanalını
   değiştirmek ikisinde birden ayar gerektirir. 5 GHz'te genişletici modemi izliyor.
+  Sayarken ağları değil cihazları say (`same_device` ile grupla): "(gizli)" satırları görünür bir
+  ağın aynı radyodaki ikinci BSS'i (komşu FiberHGW'lerde 20:23:51:… → 22:23:51:…, kendi mesh
+  ağlarımız 1E:69:45:… ve C2:2E:5F:9D:…); aynı kanalda, ek yük getirmez.
 
 Bakılacaklar:
 - Yeni "genişletici … bağlantıyı kesti" ya da "Bağlantı, Wi-Fi kopmadan N sn önce gitti" kesintileri.
