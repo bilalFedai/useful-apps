@@ -44,6 +44,11 @@ Kayıtlar `netmon-tray/kayit/` klasöründe; git'te yok, yalnızca o bilgisayard
 Bakılacaklar:
 - Yeni "genişletici … bağlantıyı kesti" ya da "Bağlantı, Wi-Fi kopmadan N sn önce gitti" kesintileri.
   Bunlar genişleticinin modemle bağlantısının koptuğunu gösterir.
+- `sessiz kopma (internet kesilmedi)` satırları: özellikle "genişleticinin iki bandı birden gitti"
+  yorumu, genişleticinin kendisinin ya da modemle bağlantısının gittiğini gösterir; laptop o an
+  modemin 2.4'üne geçtiği için ping kaybı olmaz. Kopma sıklığını bunlarla birlikte say. Laptopun
+  açık olduğu süreyi de hesaba kat (durum.log satırlarının olmadığı saatler kapalıdır): örn. 05.12'de
+  laptop gece 01:26–11:16 kapalıydı.
 - `durum.log`'da kesinti sütunu, kayıp ve titreşim artışı.
 - Kanal durumunun "kalabalık" olduğu saatler.
 - "yan yana kanal" uyarısı.
@@ -99,6 +104,18 @@ adımlar:
   … lost`); `describe_wifi()` adımlara çevirir. Wi-Fi kopmadan >1.5 sn önce modem ping'i gittiyse
   "arkadaki bağlantı koptu" yorumu yapılır. Ethernet'te `carrier_changes` farkı (son başarılı
   ölçümden bitişe). Günlük okunamazsa (`adm` grubu yok) yalnızca olaylar eksik kalır.
+- `wifi_events()` günlüğü önce sondan okur (`-n limit`), zaman penceresini Python'da süzer; son
+  kayıtlar pencereyi kapsamıyorsa `--since/--until` ile tamamlar. Nedeni: 05.12 açılışında saat
+  3 saat ileri başladı (14:16, sonra 11:16'ya düzeldi; donanım saati yerel saatte yazılmış, büyük
+  olasılıkla Windows'la çift açılış). journalctl'ın `--since/--until`'ı zamana göre ikili arama
+  yaptığı için o açılışın olaylarını hiç döndürmedi (11:32 kopması bu yüzden ilk bakışta görünmedi).
+- Sessiz kopmalar (`_start_wifi_check` → `_wifi_checked` → `_record_silent`): Wi-Fi'deyken ve
+  kesinti yokken dakikada bir son olaylar okunur, `wifi_clusters()` ile 30 sn'lik gruplara bölünür.
+  `is_drop()`: grupta sinyal kaybı (`lost`/`beacon`) ya da erişim noktasının attığı kopma varsa
+  sayılır; bilgisayarın kendi kestiği (uyku, kapanma, normal dolaşma) sayılmaz. Bir kesintiyle (±30
+  sn) çakışan gruplar atlanır, onlar kesinti satırında zaten anlatılıyor. Son 30 sn'deki grup
+  bitmemiş olabileceği için bir sonraki bakışa bırakılır. Açılışta okuma son kaydın bitişinden
+  (en fazla 2 gün geriye) başlar; böylece uygulama kapalıyken olanlar da eklenir, tekrar yazılmaz.
 - Modem / genişletici ayrımı (`_ap_role`, `device_key`): ağ geçidinin MAC'i (`/proc/net/arp`) ile
   BSSID'nin 2–5. baytları aynıysa (ilk baytın yerel-yönetilen bitleri yok sayılır) "modem"; modem
   aynı Wi-Fi adını yayınlıyorsa diğer cihazlar "genişletici", değilse "erişim noktası". Laptopta

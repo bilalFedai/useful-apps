@@ -28,6 +28,11 @@ Ubuntu GNOME paneline ağ kalitesi göstergesi ve hızlı DNS değiştirici. Tek
     vermedi" / "Wi-Fi sinyali kayboldu"
   - Ethernet: "ethernet bağlantısı koptu: kablo çıktı ya da modem yeniden başladı"
   - Uygulama açılırken ve bilgisayar uykudan uyanırken bağlantının kurulması kesinti sayılmaz
+  - **Sessiz kopmalar:** Wi-Fi koptuğu halde bilgisayar bir saniyede başka erişim noktasına geçtiği
+    için internetin kesilmediği durumlar da (örn. genişleticinin iki bandı birden gidince modeme
+    geçmek) dakikada bir sistem günlüğünden okunup `sessiz kopma (internet kesilmedi)` türüyle
+    kaydedilir. Genişletici sorunlarının erken işaretidir; uygulama kapalıyken olanlar açılışta
+    (en fazla 2 gün geriye) eklenir
 - **DNS sunucusu:** Otomatik (ev modemi) / Cloudflare / Google / Quad9 / AdGuard; her birinin ölçülen yanıt süresi, en hızlısı ★ ile işaretli
 - **Şifreli DNS (DNS-over-TLS):** DNS sorguları şifreli gider; servis sağlayıcı okuyamaz ve değiştiremez (DNS ile yapılan erişim engellerini de aşar). Ev modemi desteklemediği için Otomatik'teyken açılırsa Cloudflare'e geçer. Ağ şifreli DNS'i (port 853) engelliyorsa otomatik olarak şifresize döner ve bildirir
 - Grafik süresi (1 dk – 1 sa), ölçüm aralığı, oturum açılışında başlatma
@@ -51,7 +56,7 @@ Ayarlar: `~/.config/netmon-tray/config.json`.
 Kayıtlar uygulama klasöründeki `kayit/` altında; git'e girmez (`.gitignore`), her bilgisayarda ayrı
 tutulur. Klasöre yazılamıyorsa `~/.local/state/netmon-tray/` kullanılır. Üç dosya var, hepsi
 sekmeyle ayrılmış:
-- `kesintiler.log`: her kesinti, olduğu anda (başlangıç, süre, tür, bağlantı, olaylar, yorum)
+- `kesintiler.log`: her kesinti ve sessiz kopma, olduğu anda (başlangıç, süre, tür, bağlantı, olaylar, yorum)
 - `durum.log`: her saatin :00, :15, :30 ve :45'inde bir satır. Satırda bağlantı (cihaz, bant,
   kanal, sinyal; ethernet'te hız, kablo kopması, hatalı paket), son 15 dakikanın internet ve modem
   gecikmesi / kaybı, o aradaki kesinti sayısı, kanal durumu (en sakin 2.4 GHz kanalı dahil), modem

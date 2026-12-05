@@ -103,6 +103,9 @@ OUTAGE_KEEP = 50          # bellekte tutulan kesinti sayısı (dosyada hepsi kal
 OUTAGE_MENU = 10          # menüde gösterilen kesinti sayısı
 STATUS_INTERVAL = 15 * 60      # durum kaydı ve Wi-Fi kanal taraması aralığı (saat başı, :15, :30, :45)
 STRONG_NEIGHBOR = 40           # bu sinyal (%) ve üstündeki komşu ağ "güçlü" sayılır
+SILENT_KIND = "sessiz kopma (internet kesilmedi)"  # Wi-Fi koptu ama bilgisayar hemen başka noktaya geçti
+WIFI_CHECK_EVERY = 60          # sessiz kopmalar için sistem günlüğüne bakma aralığı (sn)
+WIFI_CLUSTER_GAP = 30          # aralarında bundan az süre olan Wi-Fi olayları tek kopma sayılır (sn)
 NOTIFY_GAP = 6 * 3600          # aynı kanal uyarısı en fazla 6 saatte bir
 
 # İnternet hedefleri: ikisine birden ping atılır, en hızlı yanıt alınır. Biri ICMP'yi
@@ -505,27 +508,44 @@ def journal_readable():
     return _journal_ok
 
 
-def wifi_events(iface, since, until):
+def wifi_events(iface, since, until, limit=3000):
     """Günlükten Wi-Fi olayları: (zaman, tür, bssid, neden, yerel) listesi ve bssid -> frekans.
     Günlük okunamıyorsa None."""
     if not iface or not journal_readable():
         return None
-    try:
-        r = subprocess.run(["journalctl", "-q", "--no-pager", "-o", "json",
-                            "--since", f"@{int(since)}", "--until", f"@{int(until) + 1}",
-                            "-t", "wpa_supplicant", "-t", "kernel"],
-                           capture_output=True, text=True, timeout=15)
-    except (OSError, subprocess.SubprocessError):
+    base = ["journalctl", "-q", "--no-pager", "-o", "json", "--output-fields=MESSAGE,SYSLOG_IDENTIFIER",
+            "-t", "wpa_supplicant", "-t", "kernel"]
+
+    def read(args):
+        try:
+            r = subprocess.run(base + args, capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        out = []
+        for line in r.stdout.splitlines():
+            try:
+                j = json.loads(line)
+                out.append((int(j["__REALTIME_TIMESTAMP"]) / 1e6, j))
+            except (ValueError, KeyError, TypeError):
+                continue
+        return out
+
+    # Önce günlüğün sonundan oku: --since/--until zamana göre ikili arama yapar ve açılışta saat
+    # geri alındıysa (örn. Windows'la çift açılışta donanım saati yerel saatte) o açılışın olaylarını
+    # kaçırır. Son kayıtlar pencereyi kapsamıyorsa zamana göre aramayla tamamla.
+    entries = read(["-n", str(limit)])
+    if entries is None:
         return None
+    if len(entries) >= limit and min(t for t, _ in entries) > since:
+        more = read(["--since", f"@{int(since)}", "--until", f"@{int(until) + 1}"]) or []
+        seen = {j.get("__CURSOR") for _, j in entries}
+        entries = sorted(entries + [e for e in more if e[1].get("__CURSOR") not in seen], key=lambda e: e[0])
     events, freqs = [], {}
     prefix = f"{iface}: "
-    for line in r.stdout.splitlines():
-        try:
-            j = json.loads(line)
-            msg = j.get("MESSAGE")
-            t = int(j["__REALTIME_TIMESTAMP"]) / 1e6
-        except (ValueError, KeyError, TypeError):
+    for t, j in entries:
+        if not since <= t <= until + 1:
             continue
+        msg = j.get("MESSAGE")
         if not isinstance(msg, str) or not msg.startswith(prefix):
             continue
         ident = j.get("SYSLOG_IDENTIFIER")
@@ -540,21 +560,31 @@ def wifi_events(iface, since, until):
                 events.append((t, "beacon", None, None, False))
         elif ident == "kernel" and (m := _RE_LOST.search(msg)):
             events.append((t, "lost", m[1].lower(), None, False))
+    events.sort(key=lambda e: e[0])
     return events, freqs
 
 
 def describe_wifi(events, freqs, start, role_of):
     """Wi-Fi olaylarını okunur adımlara çevir. (adımlar, ilk kopma zamanı)"""
     steps, first_disc, signal_lost_t = [], None, None
-    for t, kind, bssid, reason, local in events:
+
+    def where_of(bssid):
+        return f"{role_of(bssid)} {band_name(freqs.get(bssid))}".strip()
+
+    for i, (t, kind, bssid, reason, local) in enumerate(events):
         if kind in ("beacon", "lost"):
-            if signal_lost_t is None or t - signal_lost_t > 5:
-                steps.append("sinyal kayboldu")
+            if bssid is None:   # beacon kaybında BSSID yazmaz; hemen ardından gelen kopmadan al
+                bssid = next((e[2] for e in events[i + 1:] if e[1] == "disc" and e[0] - t < 15), None)
+            text = f"{where_of(bssid)} sinyali kayboldu" if bssid else "sinyal kayboldu"
+            if (signal_lost_t is not None and t - signal_lost_t <= 5 and steps
+                    and steps[-1].endswith("kayboldu")):
+                if bssid:
+                    steps[-1] = text   # aynı olay: ayrıntılı olanı tut
+            else:
+                steps.append(text)
             signal_lost_t = t
             continue
-        who = role_of(bssid)
-        band = band_name(freqs.get(bssid))
-        where = f"{who} {band}".strip()
+        where = where_of(bssid)
         if kind == "disc":
             if first_disc is None:
                 first_disc = t
@@ -567,6 +597,23 @@ def describe_wifi(events, freqs, start, role_of):
         elif kind == "conn":
             steps.append(f"bağlandı: {where}")
     return steps, first_disc
+
+
+def wifi_clusters(events, gap=WIFI_CLUSTER_GAP):
+    """Wi-Fi olaylarını aralarında `gap` saniyeden az olan gruplara böl."""
+    out = []
+    for e in events:
+        if out and e[0] - out[-1][-1][0] < gap:
+            out[-1].append(e)
+        else:
+            out.append([e])
+    return out
+
+
+def is_drop(cluster):
+    """Grupta istemeden olan bir kopma var mı: sinyal kaybı ya da erişim noktasının attığı kopma.
+    (Bilgisayarın kendi kestiği bağlantılar, örn. uyku / kapanma, sayılmaz.)"""
+    return any(k in ("lost", "beacon") or (k == "disc" and not loc) for _, k, _, _, loc in cluster)
 
 
 def wrap_steps(steps, width=95):
@@ -896,6 +943,12 @@ class TrayApp:
         self.survey_t = -STATUS_INTERVAL  # monotonic: son tarama başlangıcı
         self.status_slot = int(time.time() // STATUS_INTERVAL)  # ilk durum satırı bir sonraki çeyrekte
         self.period_outages = 0          # bu 15 dakikada başlayan kesinti sayısı
+        self.period_silent = 0           # bu 15 dakikada kaydedilen sessiz kopma sayısı
+        # Sessiz kopmalar için günlük bu andan itibaren okunur: son kayıttan sonrası (uygulama
+        # kapalıyken olanlar da yakalansın), en fazla 2 gün geriye.
+        last_end = max((o["start"] + o["dur"] for o in self.outages), default=0)
+        self.wifi_check_t = max(time.time() - 2 * 86400, last_end + 1)
+        self.wifi_check_busy = False
         self.notified = {}               # uyarı türü -> son bildirim zamanı
         self.icon_seq = 0
         self.icon_files = []
@@ -1381,6 +1434,74 @@ class TrayApp:
         elif (wifi and self.armed and not self.survey_busy
               and time.monotonic() - self.survey_t > STATUS_INTERVAL):
             self._start_survey(s, log=False)       # açılışta: menü için, kayda yazmadan
+        if (s["type"] == "wifi" and self.armed and not self.outage and not self.wifi_check_busy
+                and time.time() - self.wifi_check_t >= WIFI_CHECK_EVERY + 2 * WIFI_CLUSTER_GAP):
+            self._start_wifi_check(s["iface"])
+
+    # ── sessiz kopmalar: Wi-Fi koptu ama bilgisayar hemen başka erişim noktasına geçti ──
+    def _start_wifi_check(self, iface):
+        self.wifi_check_busy = True
+        since, until = self.wifi_check_t, time.time() - WIFI_CLUSTER_GAP
+
+        def job():
+            ev = None
+            try:
+                ev = wifi_events(iface, since, until, limit=500 if until - since < 600 else 3000)
+            except Exception:
+                traceback.print_exc()
+            GLib.idle_add(self._wifi_checked, ev, since, until)
+        threading.Thread(target=job, daemon=True).start()
+
+    def _wifi_checked(self, ev, since, until):
+        self.wifi_check_busy = False
+        if self.outage:
+            return False   # kesinti bitince yeniden bakılır; o ana denk gelen olaylar kesinti kaydına girer
+        try:
+            next_t = until
+            if ev is not None:
+                events = [e for e in ev[0] if since <= e[0] < until]
+                freqs = {**self.known_aps, **ev[1]}
+                for cl in wifi_clusters(events):
+                    if cl[-1][0] > until - WIFI_CLUSTER_GAP:
+                        next_t = cl[0][0]   # grup sürüyor olabilir: bir sonraki bakışta tamamı okunur
+                        break
+                    a, b = cl[0][0], cl[-1][0]
+                    # kesintiye denk gelen olaylar zaten kesinti kaydında anlatılıyor
+                    if (not is_drop(cl)
+                            or any(o["start"] - WIFI_CLUSTER_GAP <= b
+                                   and a <= o["start"] + o["dur"] + WIFI_CLUSTER_GAP for o in self.outages)):
+                        continue
+                    self._record_silent(cl, freqs)
+            self.wifi_check_t = next_t
+        except Exception:
+            traceback.print_exc()
+            self.wifi_check_t = until
+        return False
+
+    def _record_silent(self, cl, freqs):
+        steps, _ = describe_wifi(cl, freqs, cl[0][0], self._ap_role)
+        gone = {b for _, k, b, _, loc in cl if b and (k == "lost" or (k == "disc" and not loc))}
+        if not gone:   # yalnızca beacon kaybı: kopan, ardından kesilen bağlantı
+            gone = {b for _, k, b, *_ in cl if b and k == "disc"}
+        roles = {self._ap_role(b) for b in gone}
+        ext_bands = {band_name(freqs.get(b)) for b in gone if self._ap_role(b) == "genişletici"}
+        if len(ext_bands) >= 2:
+            hint = ("genişleticinin iki bandı birden gitti: genişletici yeniden başlamış ya da modemle "
+                    "bağlantısı kopmuş olabilir")
+        elif roles == {"genişletici"}:
+            hint = "genişleticiyle bağlantı koptu"
+        elif roles == {"modem"}:
+            hint = "modemle bağlantı koptu (sinyal zayıf olabilir)"
+        else:
+            hint = "Wi-Fi bağlantısı koptu"
+        hint += "; bilgisayar hemen başka erişim noktasına geçtiği için internet kesilmedi"
+        ssid = ((self.last or {}).get("nm") or {}).get("ssid")
+        rec = {"start": cl[0][0], "dur": cl[-1][0] - cl[0][0], "kind": SILENT_KIND,
+               "context": f"Wi-Fi “{ssid}”" if ssid else "Wi-Fi", "steps": steps, "hint": hint}
+        self.outages = deque(sorted([*self.outages, rec], key=lambda o: o["start"], reverse=True),
+                             maxlen=OUTAGE_KEEP)
+        append_outage(rec)
+        self.period_silent += 1
 
     def _start_survey(self, s, log):
         self.survey_busy = True
@@ -1485,7 +1606,9 @@ class TrayApp:
                     f"{fmt_ms(inet['jitter'])}" if inet else "—")
         gw_txt = f"{fmt_ms(gw['avg'])} / %{gw['loss']:.1f}" if gw else "—"
         outs = str(self.period_outages) + (" (sürüyor)" if self.outage else "")
-        self.period_outages = 0
+        if self.period_silent:
+            outs += f" + {self.period_silent} sessiz kopma"
+        self.period_outages = self.period_silent = 0
         sv = self._fresh_survey(s, max_age=10 * 60)
         if sv:
             chan_txt = self._survey_lines(sv)[0].rsplit(" · tarama", 1)[0]
@@ -1562,7 +1685,7 @@ class TrayApp:
                     elif first_disc - o["start"] > 1.5:
                         rec["hint"] = (f"Bağlantı, Wi-Fi kopmadan {first_disc - o['start']:.0f} sn önce gitti: "
                                        + behind)
-                if not rec["hint"] and "sinyal kayboldu" in steps:
+                if not rec["hint"] and any(st.endswith("kayboldu") for st in steps):
                     rec["hint"] = "Wi-Fi sinyali kayboldu: uzaklık, duvar ya da parazit"
         except Exception:
             traceback.print_exc()
@@ -1736,9 +1859,11 @@ class TrayApp:
 
         # Kesintiler
         today = datetime.now().date()
-        n_today = sum(1 for o in self.outages if datetime.fromtimestamp(o["start"]).date() == today)
+        todays = [o for o in self.outages if datetime.fromtimestamp(o["start"]).date() == today]
+        n_silent = sum(1 for o in todays if o["kind"] == SILENT_KIND)
         ongoing = self.outage is not None
-        self.mi_outages.set_label(f"Kesintiler: bugün {n_today + (1 if ongoing else 0)}"
+        self.mi_outages.set_label(f"Kesintiler: bugün {len(todays) - n_silent + (1 if ongoing else 0)}"
+                                  + (f" + {n_silent} sessiz kopma" if n_silent else "")
                                   + (" (şu an kesinti var)" if ongoing else ""))
         rows = []
         if ongoing:
