@@ -3,8 +3,13 @@
 Kullanıcı Türkçe konuşuyor; yanıtlar ve arayüz metinleri Türkçe.
 
 Bu depo birkaç küçük uygulamayı tek yerde topluyor; her uygulamanın kendi klasörü ve kendi
-`CLAUDE.md`'si var (`sysmon-tray/`, `opera-vpn/`, `netmon-tray/`). O klasörde çalışırken onun
-notlarını da oku.
+`CLAUDE.md`'si var (`sysmon-tray/`, `opera-vpn/`, `netmon-tray/`, `dosya-kurtarma/`, `araclar/`).
+O klasörde çalışırken onun notlarını da oku.
+
+- Tepsi uygulamaları (sysmon, netmon, opera-vpn) üst panelde kalır. `araclar/araclar.py` hepsini
+  sekmelerde toplayan pencere; Dosya Kurtarma onun bir sekmesi, tek başına da açılır.
+- Kullanıcı dosya kurtarma için: "dosyalarımı inceleme ve kaydetme". Geliştirirken kullanıcının
+  disklerini / dosyalarını tarama; sahte verilerle test et (`dosya-kurtarma/CLAUDE.md`).
 
 İki bilgisayarda kullanılıyor: Ubuntu 22.04 (laptop, Wi-Fi) ve Ubuntu 24.04 (masaüstü,
 Ryzen 7 5800X3D + RTX 4070 Ti SUPER, **ethernet ile bağlı**). Kod ikisinde de çalışmalı;
