@@ -44,6 +44,14 @@ sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-ayatanaappind
 ./netmon_tray.py
 ```
 
+Ping root olmadan atılır. Bunun için `sysctl net.ipv4.ping_group_range` değeri `0 2147483647`
+olmalı. Bazı kurulumlarda `1 0` geliyor (kapalı); o zaman bütün ölçümler başarısız olur:
+
+```bash
+echo 'net.ipv4.ping_group_range = 0 2147483647' | sudo tee /etc/sysctl.d/60-netmon-ping.conf
+sudo sysctl --system
+```
+
 Menüden **Oturum açılışında başlat** işaretlenince `~/.config/autostart/netmon-tray.desktop` oluşturulur.
 
 DNS değişikliği NetworkManager üzerinden yapılır (`nmcli con mod` + `nmcli dev reapply`); bağlantı kopmaz.

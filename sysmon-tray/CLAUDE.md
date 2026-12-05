@@ -22,7 +22,14 @@ Kullanıcı Türkçe konuşuyor; arayüz metinleri ve yanıtlar Türkçe.
 ## Hedef makineler
 
 1. **Geliştirildiği makine:** Ubuntu 22.04, GNOME X11, laptop — i7-4710HQ (coretemp), GTX 970M + Intel iGPU (Optimus, prime-select nvidia), pil var. Burada test edildi, çalışıyor.
-2. **Bu makine (taşınacak):** Ubuntu 24.04, **Ryzen 7 5800X3D + RTX 4070 Ti SUPER**, masaüstü (pil yok). Henüz burada test EDİLMEDİ.
+2. **Masaüstü:** Ubuntu 24.04, **Ryzen 7 5800X3D + RTX 4070 Ti SUPER**, masaüstü (pil yok), anakart MSI MAG B550M
+   MORTAR WIFI (MS-7C94). 05.12.2026'da kuruldu ve test edildi, çalışıyor. Oturum Wayland değil **X11**.
+   `gir1.2-ayatanaappindicator3-0.1` kurulu değildi, kuruldu. CPU adı "AMD Ryzen 7 5800X3D 8" diye kesik çıkıyordu
+   (`short_cpu_name` yalnızca "-Core" siliyordu), düzeltildi.
+   **Fanlar görünmüyor:** hwmon'da yalnızca nvme, k10temp, r8169, iwlwifi var. `modprobe nct6775` → "No such device".
+   MSI B550 kartlarında Super I/O çoğunlukla NCT6687D'dir (doğrulanmadı) ve çekirdekte sürücüsü yok. Ağaç dışı
+   `nct6687d` DKMS modülü gerekir; Secure Boot açık olduğu için modülün MOK ile imzalanması gerekir (yeniden
+   başlatmada MOK ekranı). Kullanıcı karar vermedi. GPU fanı `nvidia-smi`'den geliyor, o görünüyor.
 
 ## 24.04 / bu makinede ilk yapılacak kontroller
 

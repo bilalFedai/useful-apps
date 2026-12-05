@@ -2,6 +2,20 @@
 
 Kök `CLAUDE.md`'deki kurallar geçerli (Türkçe, yalnızca `main`).
 
+## Masaüstünde doğrulandı (05.12.2026)
+
+- Ethernet yolu gerçek kabloyla çalışıyor: `enp42s0`, Realtek RTL8125B 2.5GbE (`r8169`). Menüde
+  `Kablolu (ethernet) · enp42s0 · 100 Mbit/s · tam çift yönlü` ve 100 Mbit/s uyarısı doğru çıktı.
+  Modem gecikmesi 0.4–0.5 ms, internet ~3 ms.
+- **Yetkisiz ping kapalıydı:** bu makinede `net.ipv4.ping_group_range = 1 0` idi
+  (`/usr/lib/sysctl.d/50-default.conf` yok). Soket `PermissionError` veriyordu. Çözüm:
+  `/etc/sysctl.d/60-netmon-ping.conf` → `net.ipv4.ping_group_range = 0 2147483647`. Yeni bir makinede
+  önce bunu kontrol et.
+- **Bağlantı 100 Mbit/s, abonelik 1000 Mbit/s.** `ethtool enp42s0`: kart 10/100/1000/2500 teklif
+  ediyor, karşı taraf (modem) yalnızca 10/100 teklif ediyor. İndirme testi ~78 Mbit/s çıktı.
+  Hatalı paket yok. Neden kablo (2 çiftli ya da hasarlı) ya da modemin LAN portu olabilir.
+  Kullanıcıya kabloyu ve portu değiştirerek denemesi söylendi; sonucu buraya yaz.
+
 ## Önemli: masaüstü bilgisayar ETHERNET ile bağlı
 
 Kullanıcının Ubuntu 24.04 masaüstü bilgisayarı (Ryzen 7 5800X3D + RTX 4070 Ti SUPER) internete

@@ -221,8 +221,9 @@ def fmt_duration(sec):
 
 
 def short_cpu_name(name):
-    for junk in ("(R)", "(TM)", "(tm)", " CPU", " Processor", "-Core", " with Radeon Graphics"):
+    for junk in ("(R)", "(TM)", "(tm)", " CPU", " Processor", " with Radeon Graphics"):
         name = name.replace(junk, "")
+    name = re.sub(r"\s+\S+-Core\b", "", name)  # "8-Core", "Eight-Core" (yalnızca "-Core" silinince "8" kalıyordu)
     name = name.split("@")[0]
     return " ".join(name.split())
 
