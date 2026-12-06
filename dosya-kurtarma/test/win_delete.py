@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """NTFS görüntüsünde Windows tarzı silme taklidi: kayıt "kullanımda değil" yapılır, kümeleri
-$Bitmap'te boşaltılır, $FILE_NAME kalır. Kullanım: win_delete.py <motor.py> <görüntü>"""
+$Bitmap'te boşaltılır, $FILE_NAME kalır. Kullanım: win_delete.py <motor.py> <görüntü> [silinecek ad…]
+(ad verilmezse mk_image.sh'in sildiği dosyalar)"""
 import sys
 import threading
 
@@ -11,6 +12,8 @@ DEL = set(("tatil_video.mp4 dogum_gunu.jpg film.webm eski.avi dizi.mkv klip.wmv 
            "muzik.flac ses.ogg sesli_not.m4a sozlesme.pdf notlar.docx notlar.odt butce.xlsx butce.xls "
            "eski_belge.doc veri.db yedek.zip ekran.png anim.gif resim.bmp foto.tiff foto.webp arsiv.7z "
            "proje.tar.gz Eski Klasor").split(" ")) | {"Eski Klasor"}
+if len(sys.argv) > 3:
+    DEL = set(sys.argv[3:])
 src = ns["Source"](img)
 vol = ns["Volume"](src, 0, src.size)
 fs = ns["NtfsFS"](vol)

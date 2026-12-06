@@ -19,6 +19,7 @@ yüklenmez), bu yüzden her şey bu tek dosyada.
 """
 
 import base64
+import bisect
 import bz2
 import collections
 import ctypes
@@ -73,6 +74,8 @@ ST_OVERWRITTEN = "overwritten"  # alanı başka dosyaya verilmiş ya da içerik 
 ST_ZEROED = "zeroed"          # içerik sıfırlanmış (SSD TRIM) — kurtarılamaz
 ST_COMPRESSED = "compressed"  # NTFS sıkıştırılmış — ham veri kurtarılır
 ST_ENCRYPTED = "encrypted"
+ST_VERIFIED = "verified"      # yapısı baştan sona denetlendi, sağlam
+ST_CORRUPT = "corrupt"        # denetimde bozuk çıktı (bir kısmı kurtarılabilir)
 
 # ───────────────────────────── yardımcılar ─────────────────────────────
 
@@ -281,12 +284,12 @@ class Emitter:
 
 class Found:
     __slots__ = ("id", "name", "root", "dir", "size", "ext", "mtime", "origin", "status",
-                 "extents", "data", "path", "note", "offset", "vol_label", "w", "h")
+                 "extents", "data", "path", "note", "offset", "vol_label", "w", "h", "chk")
 
     def to_event(self):
         return dict(id=self.id, name=self.name, root=self.root, dir=self.dir, size=self.size,
                     ext=self.ext, cat=category(self.ext), mtime=self.mtime, origin=self.origin,
-                    status=self.status, note=self.note, offset=self.offset, w=self.w, h=self.h)
+                    status=self.status, note=self.note, offset=self.offset, w=self.w, h=self.h, chk=self.chk)
 
 
 def image_dims(b):
@@ -782,6 +785,9 @@ def h_iso(r):
     media = (b"moov" in boxes or b"moof" in boxes) and (b"mdat" in boxes or ext in ("heic", "avif"))
     if ext in ("heic", "avif") and b"meta" in boxes:
         media = True
+    if boxes == [b"moov"] and pos <= 64 * MB and r.get(12, 4) == b"mvhd":
+        # tek başına dizin: parçalı bir videonun sonu olabilir (rebuild_bifragment eşleştirir)
+        ORPHAN_MOOV.setdefault(r.vol.start + r.start, (pos, 512))
     if len(boxes) < 2:
         return None
     if not media and b"mdat" not in boxes:
@@ -1487,6 +1493,7 @@ def find_candidates(buf, base, align):
 
 
 UNNAMED_DIR = "Adı bulunamayanlar"
+RB_DIR = "Geri Dönüşüm Kutusu (Windows)"
 
 
 class BytesVolume:
@@ -1625,6 +1632,16 @@ class Carver:
                             continue
                         self.add(vol, off, res, size, root)
                         skip_until = off + size
+                # video dizinleri (moov) dosyanın içinde herhangi bir baytta başlar, küme sınırında
+                # değil: parçalı videoların sonu için hizasız aranır (bulunan dosyaların içi hariç)
+                i = buf.find(b"mvhd")
+                while i >= 0:
+                    o = pos + i - 12
+                    if i >= 12 and buf[i - 8:i - 4] == b"moov" and o >= skip_until:
+                        bsz = be32(buf, i - 12)
+                        if 108 <= bsz <= 64 * MB:
+                            ORPHAN_MOOV.setdefault(vol.start + o, (bsz, align))
+                    i = buf.find(b"mvhd", i + 4)
                 vol.drop(pos, n)
                 if TEST_SLOW:
                     time.sleep(TEST_SLOW)
@@ -2083,11 +2100,11 @@ class NtfsFS(FsBase):
                 if t == 0x60 and a[8] == 0:
                     self.label = a[u16(a, 0x14):u16(a, 0x14) + u32(a, 0x10)].decode("utf-16-le", "replace")
 
-    def fixup(self, rec):
-        if len(rec) < 48 or rec[:4] != b"FILE":
+    def fixup(self, rec, magic=b"FILE"):
+        if len(rec) < 48 or rec[:4] != magic:
             return None
         uso, usc = u16(rec, 4), u16(rec, 6)
-        if usc < 2 or uso + 2 * usc > len(rec):
+        if usc < 2 or uso + 2 * usc > len(rec) or len(rec) % (usc - 1):
             return None
         stride = len(rec) // (usc - 1)
         usn = rec[uso:uso + 2]
@@ -2197,9 +2214,216 @@ class NtfsFS(FsBase):
             return None
         return bitmap_free_runs(self.bitmap, self.nclusters, 0, self.cs)
 
+    # ── klasör dizinleri ($I30), Geri Dönüşüm Kutusu, USN günlüğü ──
+
+    @staticmethod
+    def attr_named(rec, t, name):
+        for tt, a in NtfsFS.attrs(rec):
+            if tt == t and a[9] == len(name) and \
+                    a[u16(a, 10):u16(a, 10) + 2 * a[9]].decode("utf-16-le", "replace") == name:
+                return a
+        return None
+
+    @staticmethod
+    def fn_parse(c):
+        """$FILE_NAME içeriği → (üst no, üst sıra, ad, ad alanı, boyut, değişme zamanı) ya da None.
+        Artıklardan okunurken çöpü elemek için katı: ad düzgün UTF-16, yazdırılabilir olmalı."""
+        if len(c) < 0x44 or not c[0x40] or c[0x41] > 3 or len(c) < 0x42 + 2 * c[0x40]:
+            return None
+        try:
+            name = c[0x42:0x42 + 2 * c[0x40]].decode("utf-16-le")
+        except UnicodeDecodeError:
+            return None
+        if not name.isprintable() or "/" in name or "\\" in name:
+            return None
+        ref = u64(c, 0)
+        return ref & 0xFFFFFFFFFFFF, ref >> 48, name, c[0x41], u64(c, 0x30), filetime(u64(c, 0x10))
+
+    def _node(self, buf, start, end, out):
+        """Dizin düğümündeki canlı girdiler → out: (kayıt no, sıra, fn)."""
+        p = start
+        while p + 16 <= end:
+            ref, elen, clen, flags = u64(buf, p), u16(buf, p + 8), u16(buf, p + 10), u32(buf, p + 12)
+            if elen < 16 or p + elen > end:
+                break
+            if not flags & 2 and clen:
+                fn = self.fn_parse(buf[p + 16:p + 16 + clen])
+                if fn:
+                    out.append((ref & 0xFFFFFFFFFFFF, ref >> 48, fn))
+            if flags & 2:
+                break
+            p += elen
+
+    def _slack(self, buf, a, b, dirno, out):
+        """Kullanılmayan dizin alanında silinmiş girdi artıkları. Girdinin $FILE_NAME'indeki üst
+        klasör numarası bu klasör olmalı (çöpü eler); girdi başlığındaki kayıt no/sıra alınır."""
+        pat = (dirno & 0xFFFFFFFFFFFF).to_bytes(6, "little")
+        q = buf.find(pat, a + 16)
+        while 0 <= q and q + 0x44 <= b:
+            h = q - 16
+            if not h & 7 and h >= a:
+                clen = u16(buf, h + 10)
+                fn = self.fn_parse(buf[q:q + clen]) if 0x44 <= clen <= 0x242 and q + clen <= b else None
+                need = 0x42 + 2 * len(fn[2]) if fn else 0
+                if fn and fn[0] == dirno and clen in (need, (need + 7) & ~7):
+                    ref = u64(buf, h)
+                    if ref & 0xFFFFFFFFFFFF < (self.mft_size // self.rs):
+                        out.append((ref & 0xFFFFFFFFFFFF, ref >> 48, fn))
+            q = buf.find(pat, q + 8)
+
+    def index_entries(self, dirno, rec=None, slack=False):
+        """Klasörün dizin girdileri: [(kayıt no, sıra, fn)]. slack=True ise yalnızca silinmiş girdi
+        artıkları (kullanılmayan dizin blokları, blokların ve MFT kaydının boş kuyrukları)."""
+        rec = rec or self.record(dirno)
+        out = []
+        if rec is None:
+            return out
+        root = self.attr_named(rec, 0x90, "$I30")
+        if root is None or root[8] != 0:
+            return out
+        c = root[u16(root, 0x14):u16(root, 0x14) + u32(root, 0x10)]
+        if len(c) < 0x20:
+            return out
+        bsize = u32(c, 0x08)
+        if slack:
+            self._slack(rec, u32(rec, 0x18), len(rec), dirno, out)
+        else:
+            self._node(c, 0x10 + u32(c, 0x10), min(len(c), 0x10 + u32(c, 0x14)), out)
+        alloc = self.attr_named(rec, 0xA0, "$I30")
+        if alloc is None or alloc[8] != 1 or bsize not in (1024, 2048, 4096, 8192, 16384, 32768, 65536):
+            return out
+        size = u64(alloc, 0x30)
+        if size > 256 * MB:
+            return out
+        data = self.read_runs(self.decode_runs(alloc[u16(alloc, 0x20):]), size)
+        bm = self.attr_named(rec, 0xB0, "$I30")
+        bmap = bm[u16(bm, 0x14):u16(bm, 0x14) + u32(bm, 0x10)] if bm is not None and bm[8] == 0 else None
+        for k in range(len(data) // bsize):
+            blk = self.fixup(data[k * bsize:(k + 1) * bsize], b"INDX")
+            if blk is None:
+                continue
+            used = bmap is None or (k >> 3 < len(bmap) and bmap[k >> 3] >> (k & 7) & 1)
+            eo, ln = 0x18 + u32(blk, 0x18), min(bsize, 0x18 + u32(blk, 0x1C))
+            if slack:
+                self._slack(blk, ln if used else eo, bsize, dirno, out)
+            elif used:
+                self._node(blk, eo, ln, out)
+        return out
+
+    @staticmethod
+    def recycle_info(b):
+        """Windows Geri Dönüşüm Kutusu $I dosyası → (asıl tam yol, silinme zamanı, boyut) ya da None.
+        Sürüm 1 (Vista/7): yol sabit 520 bayt; sürüm 2 (8.1/10/11): uzunluklu yol."""
+        if len(b) < 28:
+            return None
+        ver, size, ft = struct.unpack_from("<QQQ", b, 0)
+        if ver == 1:
+            raw = b[24:24 + 520]
+        elif ver == 2:
+            n = u32(b, 24)
+            raw = b[28:28 + 2 * n] if 0 < n <= 32768 else b""
+        else:
+            return None
+        path = raw.decode("utf-16-le", "replace").split("\x00", 1)[0]
+        if len(path) < 3 or not path.isprintable():
+            return None
+        return path, filetime(ft), size
+
+    def usn_names(self, stop):
+        """$Extend/$UsnJrnl:$J günlüğünden ad geçmişi: {(kayıt no, sıra): (ad, üst no, üst sıra, zaman)}.
+        Windows her değişikliği buraya yazar (silme dahil); günlük dolunca eskiler düşer."""
+        names = {}
+        try:
+            ent = [e for e in self.index_entries(11) if e[2][2] == "$UsnJrnl"]
+        except Exception:
+            return names
+        if not ent:
+            return names
+        rec = self.record(ent[0][0])
+        a = self.attr_named(rec, 0x80, "$J") if rec else None
+        if a is None or a[8] != 1:
+            return names
+        runs = self.decode_runs(a[u16(a, 0x20):])
+        size = u64(a, 0x30)
+        pos = 0
+        for lcn, n in runs:
+            if stop.is_set() or pos >= size:
+                break
+            ln = min(n * self.cs, size - pos)
+            pos += ln
+            if lcn is None:  # günlüğün düşen başı seyrek (boş) alan
+                continue
+            for o in range(0, ln, 16 * MB):
+                self._usn_parse(self.vol.read(lcn * self.cs + o, min(16 * MB, ln - o)), names)
+        return names
+
+    @staticmethod
+    def _usn_parse(buf, names):
+        p, n = 0, len(buf)
+        while p + 60 <= n:
+            rl = u32(buf, p)
+            if rl == 0:  # sayfa sonu dolgusu: sonraki 8 bayt hizasına
+                p += 8
+                continue
+            major = u16(buf, p + 4)
+            if rl < 60 or rl > 4096 or rl & 7 or p + rl > n or major not in (2, 3):
+                p += 8
+                continue
+            if major == 2:
+                fr, pr = u64(buf, p + 8), u64(buf, p + 16)
+                ts, nl, no = u64(buf, p + 32), u16(buf, p + 56), u16(buf, p + 58)
+            else:
+                fr, pr = u64(buf, p + 8), u64(buf, p + 24)
+                ts, nl, no = u64(buf, p + 48), u16(buf, p + 72), u16(buf, p + 74)
+            if no + nl <= rl and nl:
+                try:
+                    name = buf[p + no:p + no + nl].decode("utf-16-le")
+                except UnicodeDecodeError:
+                    name = None
+                if name and name.isprintable():
+                    names[(fr & 0xFFFFFFFFFFFF, fr >> 48)] = (name, pr & 0xFFFFFFFFFFFF, pr >> 48, filetime(ts))
+            p += rl
+
+    def _item(self, idx, rec, ext_attrs, live=False):
+        """MFT kaydının verisi → dosya sözlüğü (ad / klasör hariç) ya da None."""
+        d = self.data_attr(rec, ext_attrs)
+        if not d or d[2] == 0:
+            return None
+        kind, val, size, aflags = d
+        status, note = ST_OK, ""
+        if kind == "res":
+            return dict(data=val, extents=[], offset=None, size=size, status=status,
+                        note="MFT kaydının içinde (küçük dosya)")
+        extents, rem, over = [], size, False
+        for lcn, n in val:
+            if rem <= 0:
+                break
+            take = min(n * self.cs, rem)
+            if lcn is None:
+                extents.append((None, take))
+            else:
+                if lcn + n > self.nclusters:
+                    over = True
+                    break
+                extents.append((self.vol.start + lcn * self.cs, take))
+                if not live and self.bitmap and bits_any_set(self.bitmap, lcn, n):
+                    over = True
+            rem -= take
+        if rem > 0 and not over:
+            over = True
+        if over:
+            status = ST_OVERWRITTEN
+        if aflags & 0x0001:
+            status, note = ST_COMPRESSED, "NTFS sıkıştırması: ham veri kurtarılır"
+        elif aflags & 0x4000:
+            status, note = ST_ENCRYPTED, "EFS ile şifreli"
+        return dict(extents=extents, data=None, offset=next((o for o, _ in extents if o is not None), None),
+                    size=size, status=status, note=note)
+
     def deleted_files(self, progress, stop):
         dirs = {}       # kayıt no → (ad, üst no, üst sıra, sıra, kullanımda)
         files = []
+        lost_dirs = {}  # adı kayıtta silinmiş klasörler: kayıt no → sıra
         ext_data = {}   # temel kayıt → uzantı kayıtlarındaki $DATA öznitelikleri
         total = max(1, self.mft_size // self.rs)
         for idx, raw in self.iter_records(stop):
@@ -2239,31 +2463,124 @@ class NtfsFS(FsBase):
                     if len(c) >= 16:
                         si_mtime = filetime(u64(c, 8))
             if fname is None:
-                # Linux ntfs3 sürücüsü silerken $FILE_NAME'i de siliyor: ad ve klasör yok,
-                # ama veri konumları duruyor → adsız olarak listelenir
+                # Linux ntfs3 sürücüsü silerken $FILE_NAME'i de siliyor: ad ve klasör kayıtta yok
+                # (aşağıda USN günlüğünde ve klasör dizinlerinin artıklarında aranır)
                 if not isdir and idx >= 24 and any(t == 0x80 for t, _ in self.attrs(rec)):
                     files.append((idx, rec, None, None, None, si_mtime))
+                elif isdir and idx >= 24 and not inuse:
+                    lost_dirs[idx] = seq
                 continue
             if isdir:
                 dirs[idx] = (fname, parent, pseq, seq, bool(inuse))
             elif idx >= 24:
                 files.append((idx, rec, fname, parent, pseq, si_mtime or fn_mtime))
 
+        # ── Windows Geri Dönüşüm Kutusu: $Recycle.Bin/<SID>/$Rxxxxxx (içerik) + $Ixxxxxx (asıl yol) ──
+        rb_roots = {no for no, d in dirs.items() if d[1] == 5 and d[0].casefold() == "$recycle.bin"}
+        sid_dirs = {no for no, d in dirs.items() if d[1] in rb_roots}
+        iinfo = {}   # (SID klasörü, ek) → (asıl yol, atılma zamanı, boyut)
+        for idx, rec, fname, parent, pseq, mtime in files:  # kutu boşaltılmış: $I kaydı da silinmiş
+            if fname and parent in sid_dirs and fname.startswith("$I"):
+                d = self.data_attr(rec, ext_data.get(idx, ()))
+                info = self.recycle_info(d[1]) if d and d[0] == "res" else None
+                if info:
+                    iinfo[(parent, fname[2:])] = info
+        live_rb = []  # kutuda duranlar (silinmemiş)
+        for sid in sid_dirs:
+            if stop.is_set() or not dirs[sid][4]:
+                continue
+            try:
+                ents = self.index_entries(sid)
+            except Exception:
+                continue
+            for no, sq, fn in ents:
+                nm = fn[2]
+                if fn[3] == 2:  # DOS 8.3 adı
+                    continue
+                if nm.startswith("$I"):
+                    rec = self.record(no)
+                    if rec and u16(rec, 0x10) == sq and u16(rec, 0x16) & 1:
+                        d = self.data_attr(rec, ext_data.get(no, ()))
+                        info = self.recycle_info(d[1]) if d and d[0] == "res" else None
+                        if info:
+                            iinfo[(sid, nm[2:])] = info
+                elif nm.startswith("$R"):
+                    live_rb.append((sid, no, sq, nm))
+
+        def rb_orig(sid, rname):
+            """$R adı → (görünen klasör, asıl ad, not)."""
+            info = iinfo.get((sid, rname[2:]))
+            if not info:
+                return "/" + RB_DIR, rname, "Windows Geri Dönüşüm Kutusu (asıl yeri bilinmiyor)"
+            path, t, _ = info
+            parts = [x for x in path.replace("/", "\\").split("\\") if x]
+            if parts and len(parts[0]) == 2 and parts[0][1] == ":":
+                parts = parts[1:]  # sürücü harfi (C:) klasör adı olamaz
+            name = parts[-1] if parts else rname
+            note = "Windows Geri Dönüşüm Kutusu · asıl yeri: %s" % path
+            if t:
+                note += " · atılma: %s" % time.strftime("%d.%m.%Y %H:%M", time.localtime(t))
+            return "/" + "/".join([RB_DIR] + parts[:-1]), name, note
+
+        # ── adı kayıtta silinmiş dosyalar: USN günlüğü, sonra klasör dizinlerinin artıkları ──
+        try:
+            usn = self.usn_names(stop)
+        except Exception:
+            usn = {}
+        seqs = {idx: u16(rec, 0x10) for idx, rec, fname, *_ in files if fname is None}
+        seqs.update(lost_dirs)
+        names_for = {}  # kayıt no → (ad, üst no, üst sıra, kaynak)
+        for idx, S in seqs.items():
+            u = usn.get((idx, S)) or usn.get((idx, (S - 1) & 0xFFFF))
+            if u:
+                names_for[idx] = (u[0], u[1], u[2], "Windows USN günlüğünden")
+        rest = set(seqs) - set(names_for)
+        if rest and not stop.is_set():
+            progress(None)
+            best = {}
+            for no, raw in self.iter_records(stop):
+                if raw[:4] != b"FILE" or not u16(raw, 0x16) & 2:
+                    continue
+                rec = self.fixup(raw)
+                if rec is None:
+                    continue
+                try:
+                    ents = self.index_entries(no, rec, slack=True)
+                except Exception:
+                    continue
+                for ref_no, sq, fn in ents:
+                    if ref_no in rest and fn[3] != 2 and sq in (seqs[ref_no], (seqs[ref_no] - 1) & 0xFFFF):
+                        if ref_no not in best or (fn[5] or 0) > (best[ref_no][5] or 0):
+                            best[ref_no] = fn
+            for ref_no, fn in best.items():
+                names_for[ref_no] = (fn[2], fn[0], fn[1], "klasör dizininin artığından")
+        for no, S in lost_dirs.items():
+            if no in names_for:
+                n = names_for.pop(no)
+                dirs[no] = (n[0], n[1], n[2], S, False)
+
         cache = {}
 
         def path_of(no, pseq_ref, depth=0):
             if no == 5:
                 return ""
+            if no in sid_dirs:
+                return "/" + RB_DIR
             key = (no, pseq_ref)
             if key in cache:
                 return cache[key]
             d = dirs.get(no)
-            if d is None or depth > 64:
-                p = "/Kayıp klasör %d" % no
+            if d is None or depth > 64 or d[4] and pseq_ref and d[3] != pseq_ref:
+                u = usn.get(key) if pseq_ref and depth <= 64 else None
+                if u:  # klasörün kaydı yok / yeniden kullanılmış: adı USN günlüğünde
+                    p = path_of(u[1], u[2], depth + 1) + "/" + u[0]
+                else:
+                    p = "/Kayıp klasör %d" % no
             else:
                 name, pno, ppseq, seq, inuse = d
-                if inuse and pseq_ref and seq != pseq_ref:
-                    p = "/Kayıp klasör %d" % no
+                if pno in sid_dirs and name.startswith("$R"):  # kutuya atılmış klasör
+                    vdir, oname, _ = rb_orig(pno, name)
+                    p = vdir + "/" + oname
                 else:
                     p = path_of(pno, ppseq, depth + 1) + "/" + name
             cache[key] = p
@@ -2273,50 +2590,29 @@ class NtfsFS(FsBase):
         for idx, rec, fname, parent, pseq, mtime in files:
             if stop.is_set():
                 break
-            d = self.data_attr(rec, ext_data.get(idx, ()))
-            if not d or d[2] == 0:
-                continue
-            kind, val, size, aflags = d
+            notes = []
+            if fname is None and idx in names_for:
+                fname, parent, pseq, how = names_for[idx]
+                notes.append("Ad %s (MFT kaydındaki ad silinmişti)" % how)
             if fname is None:
                 path = "/" + UNNAMED_DIR
+            elif parent in sid_dirs:
+                if not fname.startswith("$R"):  # $I (bilgi dosyası), desktop.ini
+                    continue
+                path, fname, rbnote = rb_orig(parent, fname)
+                notes.append(rbnote)
             else:
                 path = path_of(parent, pseq)
                 if path.startswith("/$") or fname.startswith("$") and parent == 5:
                     continue
-            status = ST_OK
-            note = ""
-            if kind == "res":
-                f = dict(data=val, extents=[], offset=None)
-                note = "MFT kaydının içinde (küçük dosya)"
-            else:
-                extents, rem, over = [], size, False
-                for lcn, n in val:
-                    if rem <= 0:
-                        break
-                    take = min(n * self.cs, rem)
-                    if lcn is None:
-                        extents.append((None, take))
-                    else:
-                        if lcn + n > self.nclusters:
-                            over = True
-                            break
-                        extents.append((self.vol.start + lcn * self.cs, take))
-                        if self.bitmap and bits_any_set(self.bitmap, lcn, n):
-                            over = True
-                    rem -= take
-                if rem > 0 and not over:
-                    over = True
-                if over:
-                    status = ST_OVERWRITTEN
-                f = dict(extents=extents, data=None,
-                         offset=next((o for o, _ in extents if o is not None), None))
-                if aflags & 0x0001:
-                    status, note = ST_COMPRESSED, "NTFS sıkıştırması: ham veri kurtarılır"
-                elif aflags & 0x4000:
-                    status, note = ST_ENCRYPTED, "EFS ile şifreli"
+            f = self._item(idx, rec, ext_data.get(idx, ()))
+            if f is None:
+                continue
+            if f["note"]:
+                notes.insert(0, f["note"])
             if fname is None:
-                if kind == "res":
-                    res = identify(BytesVolume(val), 0)
+                if f["data"] is not None:
+                    res = identify(BytesVolume(f["data"]), 0)
                 elif f["extents"] and f["extents"][0][0] is not None:
                     res = identify(self.vol, f["extents"][0][0] - self.vol.start)
                 else:
@@ -2326,54 +2622,573 @@ class NtfsFS(FsBase):
                 if not fname.lower().endswith("." + ext):
                     fname += "." + ext
                 mtime = (res or {}).get("mtime") or mtime
-                note = (note + " · " if note else "") + "Adı silinmiş (MFT kaydı %d)" % idx
-            f.update(name=fname, dir=path, size=size, ext=ext_of(fname), mtime=mtime,
-                     status=status, note=note)
+                notes.append("Adı silinmiş (MFT kaydı %d)" % idx)
+            self._finish(f, fname, path, mtime, notes)
             out.append(f)
+        for sid, no, sq, nm in live_rb:
+            if stop.is_set():
+                break
+            vdir, oname, rbnote = rb_orig(sid, nm)
+            self._rb_live(no, sq, oname, vdir, rbnote + " · kutuda duruyor", ext_data, out, stop, 0)
         return out
+
+    @staticmethod
+    def si_mtime(rec):
+        for t, a in NtfsFS.attrs(rec):
+            if t == 0x10 and a[8] == 0:
+                c = a[u16(a, 0x14):]
+                if len(c) >= 16:
+                    return filetime(u64(c, 8))
+        return None
+
+    @staticmethod
+    def _finish(f, fname, path, mtime, notes):
+        f.update(name=fname, dir=path, ext=ext_of(fname), mtime=mtime, note=" · ".join(n for n in notes if n))
+        if path == "/" + RB_DIR or path.startswith("/" + RB_DIR + "/"):
+            f["orig_dir"] = path[len(RB_DIR) + 1:]  # klasör süzgeci asıl yere göre
+
+    def _rb_live(self, no, sq, name, vdir, note, ext_data, out, stop, depth):
+        """Kutuda duran $R dosyası ya da klasörü (içindekilerle)."""
+        rec = self.record(no)
+        if rec is None or u16(rec, 0x10) != sq or not u16(rec, 0x16) & 1 or depth > 32:
+            return
+        if u16(rec, 0x16) & 2:
+            for cno, csq, fn in self.index_entries(no, rec):
+                if stop.is_set():
+                    return
+                if fn[3] != 2:
+                    self._rb_live(cno, csq, fn[2], vdir + "/" + name, note, ext_data, out, stop, depth + 1)
+            return
+        f = self._item(no, rec, ext_data.get(no, ()), live=True)
+        if f is not None:
+            self._finish(f, name, vdir, self.si_mtime(rec), [f["note"], note])
+            out.append(f)
+
+
+VSS_GUID = bytes.fromhex("6b87083876c1484eb7ae04046e6cc752")
+
+
+def vss_snapshots(vol):
+    """Windows gölge kopyaları (Volume Shadow Copy, geri yükleme noktaları): NTFS bölümünün
+    0x1E00'ündeki başlık ve katalog blokları → [{created, size}]; VSS yoksa None."""
+    h = vol.read(0x1E00, 128)
+    if len(h) < 0x40 or h[:16] != VSS_GUID or u32(h, 0x14) != 1:
+        return None
+    out, seen, cat = [], set(), u64(h, 0x30)
+    while cat and cat not in seen and len(seen) < 256 and cat + 16384 <= vol.size:
+        seen.add(cat)
+        blk = vol.read(cat, 16384)
+        if len(blk) < 16384 or blk[:16] != VSS_GUID or u32(blk, 0x14) != 2:
+            break
+        for o in range(128, 16384, 128):
+            if u64(blk, o) == 2:
+                out.append(dict(created=filetime(u64(blk, o + 0x30)), size=u64(blk, o + 8)))
+        cat = u64(blk, 0x28)
+    out.sort(key=lambda x: x["created"] or 0)
+    return out
 
 
 class ExtFS(FsBase):
-    """ext2/3/4: silinen dosyaların adları kurtarılamaz (ext4 silmede blok listesini siler);
-    yalnızca boş blok eşlemi kullanılır → derin tarama yalnızca boş alanda."""
+    """ext2/3/4. Silinen dosyalar üç kaynaktan bulunur:
+    - Parçalı büyük dosyalar: ext4 silerken inode'daki blok listesini (extent) ve boyutu sıfırlar, ama
+      dosya 4'ten çok parçalıysa liste ayrı bir "yaprak" blokta durur; inode'daki göstergesi ve yaprak
+      blok silinmez. Boyut içerikten (identify) bulunur.
+    - Kayıt defteri (jbd2 journal, inode 8): inode tablosu ve klasör bloklarının eski kopyaları. Silmeden
+      önceki inode kopyası tam boyutu ve blok listesini verir (küçük dosyalar için tek yol). Defter
+      döngüseldir: silmeden sonra çok yazıldıysa eski kopyalar gider.
+    - Adlar: ext4 silinen klasör girişini öncekinin rec_len'ini uzatarak gizler; ad ve inode numarası
+      boşlukta kalır. Defterdeki klasör bloğu kopyaları ve silinen klasörlerin (defterdeki inode
+      kopyasıyla bulunan) blokları da okunur. ext2'de blok listesi silinmez, doğrudan kullanılır."""
+    named = True
     kind = "ext4"
+    JMAGIC = 0xC03B3998
 
     def __init__(self, vol):
         self.vol = vol
         sb = vol.read(1024, 1024)
-        if u16(sb, 0x38) != 0xEF53:
+        if len(sb) < 1024 or u16(sb, 0x38) != 0xEF53:
             raise ValueError("ext değil")
         self.bs = 1024 << u32(sb, 0x18)
         self.cs = self.bs
-        incompat = u32(sb, 0x60)
+        incompat = self.incompat = u32(sb, 0x60)
+        self.ro_compat = u32(sb, 0x64)
         self.is64 = bool(incompat & 0x80)
         self.blocks = u32(sb, 4) | ((u32(sb, 0x150) << 32) if self.is64 else 0)
         self.first = u32(sb, 0x14)
         self.bpg = u32(sb, 0x20)
-        self.desc = u16(sb, 0xFE) if self.is64 else 32
-        self.desc = self.desc or 32
+        self.ipg = u32(sb, 0x28)
+        self.ninodes = u32(sb, 0)
+        self.isz = u16(sb, 0x58) if u32(sb, 0x4C) >= 1 else 128
+        self.jinum = u32(sb, 0xE0) if u32(sb, 0x5C) & 4 else 0
+        self.desc = (u16(sb, 0xFE) if self.is64 else 32) or 32
         self.kind = "ext4" if incompat & 0x40 else "ext3" if u32(sb, 0x5C) & 4 else "ext2"
         self.label = sb[0x78:0x88].split(b"\x00")[0].decode("utf-8", "replace")
-
-    def free_runs(self):
-        ngroups = (self.blocks - self.first + self.bpg - 1) // self.bpg
-        gdt = self.vol.read((self.first + 1) * self.bs, ngroups * self.desc)
-        per = self.bpg // 8
-        parts = []
-        for g in range(ngroups):
+        # meta_bg: grup tanımlayıcıları dağınık; okunmuyor (yalnızca derin tarama)
+        self.named = not incompat & 0x10 and bool(self.ipg) and self.isz >= 128
+        self.ngroups = (self.blocks - self.first + self.bpg - 1) // self.bpg
+        gdt = vol.read((self.first + 1) * self.bs, self.ngroups * self.desc)
+        self.groups = []
+        for g in range(self.ngroups):
             d = gdt[g * self.desc:(g + 1) * self.desc]
             if len(d) < 32:
-                parts.append(b"\xff" * per)
+                self.groups.append(None)
                 continue
-            flags = u16(d, 0x12)
-            loc = u32(d, 0) | ((u32(d, 0x20) << 32) if self.is64 and self.desc >= 64 else 0)
-            if flags & 2:  # BLOCK_UNINIT: hiç kullanılmamış
-                parts.append(bytes(per))
+            hi = self.is64 and self.desc >= 64
+            self.groups.append(dict(
+                bbm=u32(d, 0) | ((u32(d, 0x20) << 32) if hi else 0),
+                itable=u32(d, 8) | ((u32(d, 0x28) << 32) if hi else 0),
+                flags=u16(d, 0x12), unused=u16(d, 0x1C) | ((u16(d, 0x32) << 16) if hi else 0)))
+        self._bm = None
+
+    def _bitmap(self):
+        if self._bm is None:
+            per = self.bpg // 8
+            parts = []
+            for g in self.groups:
+                if g is None:
+                    parts.append(b"\xff" * per)
+                elif g["flags"] & 2:  # BLOCK_UNINIT: hiç kullanılmamış
+                    parts.append(bytes(per))
+                else:
+                    bm = self.vol.read(g["bbm"] * self.bs, per)
+                    parts.append(bm + b"\xff" * (per - len(bm)))
+            self._bm = b"".join(parts)
+        return self._bm
+
+    def free_runs(self):
+        return bitmap_free_runs(self._bitmap(), self.blocks - self.first, 0, self.bs, self.first)
+
+    def used(self, blk):
+        i = blk - self.first
+        bm = self._bitmap()
+        return i < 0 or i >> 3 >= len(bm) or bm[i >> 3] >> (i & 7) & 1
+
+    def block(self, b):
+        return self.vol.read(b * self.bs, self.bs) if 0 < b < self.blocks else b""
+
+    def inode(self, n):
+        g, i = divmod(n - 1, self.ipg)
+        gd = self.groups[g] if 0 <= g < len(self.groups) else None
+        if gd is None:
+            return b""
+        return self.vol.read(gd["itable"] * self.bs + i * self.isz, self.isz)
+
+    # ── blok listesi ──
+    def _ext_node(self, b, out, depth, seen):
+        if len(b) < 12 or u16(b, 0) != 0xF30A:
+            return False
+        n, mx, d = u16(b, 2), u16(b, 4), u16(b, 6)
+        if n > mx or 12 + 12 * n > len(b) or d != depth or d > 5:
+            return False
+        for k in range(n):
+            e = 12 + 12 * k
+            if d == 0:
+                ln = u16(b, e + 4)
+                uninit = ln > 32768
+                ln -= 32768 if uninit else 0
+                p = u32(b, e + 8) | (u16(b, e + 6) << 32)
+                if not ln or p + ln > self.blocks or p < self.first:
+                    return False
+                out.append((u32(b, e), p, ln, uninit))
             else:
-                bm = self.vol.read(loc * self.bs, per)
-                parts.append(bm + b"\xff" * (per - len(bm)))
-        bm = b"".join(parts)
-        return bitmap_free_runs(bm, self.blocks - self.first, 0, self.bs, self.first)
+                leaf = u32(b, e + 4) | (u16(b, e + 8) << 32)
+                if leaf in seen or not self.first < leaf < self.blocks or len(seen) > 100000:
+                    return False
+                seen.add(leaf)
+                if not self._ext_node(self.block(leaf), out, d - 1, seen):
+                    return False
+        return True
+
+    def _indirect(self, ib, limit):
+        """ext2/3 blok göstergeleri → [(mantıksal, fiziksel, 1, False)]"""
+        out, per = [], self.bs // 4
+        ptrs = struct.unpack_from("<15I", ib)
+
+        def walk(blk, level, lbase):
+            if not blk or len(out) > limit:
+                return
+            if level == 0:
+                if blk < self.blocks:
+                    out.append((lbase, blk, 1, False))
+                return
+            b = self.block(blk)
+            if len(b) < self.bs:
+                return
+            span = per ** (level - 1)
+            for i, p in enumerate(struct.unpack_from("<%dI" % per, b)):
+                if p:
+                    walk(p, level - 1, lbase + i * span)
+        for i in range(12):
+            walk(ptrs[i], 0, i)
+        walk(ptrs[12], 1, 12)
+        walk(ptrs[13], 2, 12 + per)
+        walk(ptrs[14], 3, 12 + per + per * per)
+        return out
+
+    def block_map(self, ino, deleted=False):
+        """inode → [(mantıksal blok, fiziksel blok, uzunluk, yazılmamış)] ya da None. deleted: ext4'ün
+        sildiği inode'da yaprak blok göstergeleri aranır (başlıktaki sayı ve derinlik sıfırlanmış)."""
+        ib, flags = ino[0x28:0x28 + 60], u32(ino, 0x20)
+        if flags & 0x10000000:  # satır içi veri (inline_data)
+            return None
+        if not flags & 0x80000:
+            m = self._indirect(ib, 1 << 22)
+            return m or None
+        out = []
+        if u16(ib, 0) != 0xF30A:
+            return None
+        if u16(ib, 2):
+            return out if self._ext_node(ib, out, u16(ib, 6), set()) and out else None
+        if not deleted:
+            return None
+        seen = set()
+        for k in range(4):
+            e = 12 + 12 * k
+            leaf = u32(ib, e + 4) | (u16(ib, e + 8) << 32)
+            if not self.first < leaf < self.blocks or leaf in seen:
+                continue
+            b = self.block(leaf)
+            if len(b) < 12 or u16(b, 0) != 0xF30A or not u16(b, 2):
+                continue
+            seen.add(leaf)
+            part = []
+            if self._ext_node(b, part, u16(b, 6), seen) and (not part or part[0][0] == u32(ib, e)):
+                out += part
+        out.sort()
+        return out or None
+
+    def _layout(self, m, size):
+        """blok listesi → dosyanın extents listesi [(mutlak ofset ya da None, bayt)] (size'a kesilir)"""
+        ext, pos, bs = [], 0, self.bs
+        for lb, pb, ln, uninit in m:
+            if lb * bs >= size:
+                break
+            if lb * bs > pos:
+                ext.append((None, lb * bs - pos))
+                pos = lb * bs
+            take = min(ln * bs, size - pos)
+            if take <= 0:
+                continue
+            ext.append((None if uninit else self.vol.start + pb * bs, take))
+            pos += take
+        if pos < size:
+            ext.append((None, size - pos))
+        return ext
+
+    # ── klasörler ──
+    def _dir_block(self, b):
+        """Klasör bloğu → (girişler, silinmiş girişler) ya da None (klasör bloğu değilse).
+        Giriş: (inode, ad, tür)."""
+        live, gone, p, bs = [], [], 0, len(b)
+        while p < bs:
+            if p + 8 > bs:
+                return None
+            ino, rl, nl, ft = u32(b, p), u16(b, p + 4), b[p + 6], b[p + 7]
+            if rl < 8 or rl % 4 or p + rl > bs or (nl and 8 + nl > rl) or ino > self.ninodes:
+                return None
+            if ino and nl:
+                nm = self._name(b[p + 8:p + 8 + nl])
+                if nm is None:
+                    return None
+                live.append((ino, nm, ft))
+            q, end = p + ((8 + nl + 3) & ~3), p + rl
+            while q + 12 <= end:  # boşlukta silinmiş girişler
+                gi, grl, gnl, gft = u32(b, q), u16(b, q + 4), b[q + 6], b[q + 7]
+                if 0 < gi <= self.ninodes and gnl and 1 <= gft <= 7 and q + 8 + gnl <= end \
+                        and grl >= 8 + gnl and not grl % 4:
+                    nm = self._name(b[q + 8:q + 8 + gnl])
+                    if nm is not None and nm not in (".", ".."):
+                        gone.append((gi, nm, gft))
+                        q += (8 + gnl + 3) & ~3
+                        continue
+                q += 4
+            p = end
+        return live, gone
+
+    @staticmethod
+    def _name(raw):
+        if b"\x00" in raw or b"/" in raw:
+            return None
+        try:
+            s = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        return s if s.isprintable() else None
+
+    def _dir_blocks(self, m):
+        for lb, pb, ln, uninit in (m or [])[:4096]:
+            if uninit:
+                continue
+            for k in range(min(ln, 65536)):
+                yield pb + k, self.block(pb + k)
+
+    # ── kayıt defteri ──
+    def _journal(self, want, progress, stop):
+        """Defterdeki eski kopyalar: ({inode: [(sıra, inode baytları)]}, [(sıra, blok, girişler)])."""
+        icopies, dcopies = collections.defaultdict(list), []
+        if not self.jinum:
+            return icopies, dcopies
+        jm = self.block_map(self.inode(self.jinum))
+        if not jm:
+            return icopies, dcopies
+        jphys = {}
+        for lb, pb, ln, _ in jm:
+            for k in range(ln):
+                jphys[lb + k] = pb + k
+        jsb = self.block(jphys.get(0, 0))
+        if len(jsb) < 64 or be32(jsb, 0) != self.JMAGIC or be32(jsb, 4) not in (3, 4) \
+                or be32(jsb, 12) != self.bs:
+            return icopies, dcopies
+        maxlen, jfirst = min(be32(jsb, 16), len(jphys)), be32(jsb, 20)
+        inc = be32(jsb, 0x28) if be32(jsb, 4) == 4 else 0
+        csum3, csum2, b64 = bool(inc & 0x10), bool(inc & 0x8), bool(inc & 0x2)
+        tsz = 16 if csum3 else (12 + (2 if csum2 else 0)) - (0 if b64 else 4)
+        tail = 4 if csum3 or csum2 else 0
+        itab = sorted((g["itable"], g["itable"] + (self.ipg * self.isz + self.bs - 1) // self.bs, n)
+                      for n, g in enumerate(self.groups) if g)
+        starts = [a for a, _, _ in itab]
+        per_blk = self.bs // self.isz
+        pending = {}  # defter bloğu → (sıra, hedef blok, kaçış)
+
+        def use(seq, target, data):
+            i = bisect.bisect_right(starts, target) - 1
+            if i >= 0 and target < itab[i][1]:
+                a, _, g = itab[i]
+                base = g * self.ipg + (target - a) * per_blk + 1
+                for k in range(per_blk):
+                    if base + k in want:
+                        icopies[base + k].append((seq, data[k * self.isz:(k + 1) * self.isz]))
+                return
+            d = self._dir_block(data)
+            if d and (d[0] or d[1]):
+                dcopies.append((seq, target, d))
+
+        def blk(i):
+            return self.block(jphys.get(i, 0))
+
+        for i in range(jfirst, maxlen):
+            if stop.is_set():
+                break
+            if i % 4096 == 0:
+                progress(i)
+            b = blk(i)
+            if i in pending:
+                seq, target, esc = pending.pop(i)
+                if esc:
+                    b = struct.pack(">I", self.JMAGIC) + b[4:]
+                use(seq, target, b)
+                continue
+            if len(b) < 12 or be32(b, 0) != self.JMAGIC or be32(b, 4) != 1:
+                continue
+            seq, p, d = be32(b, 8), 12, i
+            while p + tsz <= self.bs - tail:
+                target = be32(b, p)
+                if csum3:
+                    flags = be32(b, p + 4)
+                    if b64:
+                        target |= be32(b, p + 8) << 32
+                else:
+                    flags = struct.unpack_from(">H", b, p + 6)[0]
+                    if b64:
+                        target |= be32(b, p + 8) << 32
+                d += 1
+                if d >= maxlen:
+                    d = jfirst
+                pending[d] = (seq, target, flags & 1)
+                p += tsz + (0 if flags & 2 else 16)
+                if flags & 8:
+                    break
+        for d, (seq, target, esc) in list(pending.items()):  # defterin başına sarılanlar
+            if d < maxlen and not stop.is_set():
+                b = blk(d)
+                if esc:
+                    b = struct.pack(">I", self.JMAGIC) + b[4:]
+                if b:
+                    use(seq, target, b)
+        return icopies, dcopies
+
+    # ── silinen dosyalar ──
+    def deleted_files(self, progress, stop):
+        csum = self.ro_compat & 0x410  # GDT_CSUM / METADATA_CSUM: kullanılmamış inode'lar okunmaz
+        deleted, dirs_del = {}, {}
+        for g, gd in enumerate(self.groups):
+            if stop.is_set():
+                return []
+            if gd is None or csum and gd["flags"] & 1:
+                continue
+            used = self.ipg - gd["unused"] if csum else self.ipg
+            if used <= 0:
+                continue
+            tb = self.vol.read(gd["itable"] * self.bs, used * self.isz)
+            for k in range(len(tb) // self.isz):
+                ino = tb[k * self.isz:(k + 1) * self.isz]
+                n = g * self.ipg + k + 1
+                if n <= 11 or u16(ino, 0x1A) or not u32(ino, 0x14):
+                    continue
+                t = u16(ino, 0) & 0xF000
+                if t == 0x8000:
+                    deleted[n] = ino
+                elif t == 0x4000:
+                    dirs_del[n] = ino
+            progress(g)
+        if not deleted:
+            return []
+        icopies, dcopies = self._journal(set(deleted) | set(dirs_del), progress, stop)
+
+        def before(n, cur):
+            """silinmeden önceki son inode kopyası (defterde)"""
+            for seq, c in sorted(icopies.get(n, ()), key=lambda x: -x[0]):
+                if u16(c, 0x1A) and not u32(c, 0x14) and u16(c, 0) & 0xF000 == u16(cur, 0) & 0xF000 \
+                        and u32(c, 0x64) == u32(cur, 0x64):
+                    return c
+            return None
+
+        # klasör ağacı: mevcut klasörler, sonra silinen klasörler (defterdeki kopyasıyla)
+        dinfo, owner, names = {2: ("", 0)}, {}, {}
+
+        def read_dir(dn, m, rank):
+            for pb, b in self._dir_blocks(m):
+                if stop.is_set():
+                    return
+                owner[pb] = dn
+                d = self._dir_block(b)
+                if not d:
+                    continue
+                for ino, nm, ft in d[0]:
+                    if nm == "..":
+                        dinfo.setdefault(dn, ("?", ino))
+                    elif nm != "." and ft == 2 or (ino in dirs_del and nm != "."):
+                        if ino not in dinfo or dinfo[ino][0] == "?":
+                            dinfo[ino] = (nm, dn)
+                        if ino not in seen_dirs and ino not in dirs_del:
+                            seen_dirs.add(ino)
+                            queue_.append(ino)
+                    if ino in deleted and nm not in (".", ".."):  # silinmiş klasörün içinde kalan
+                        names.setdefault(ino, (rank, nm, dn))
+                for ino, nm, ft in d[1]:
+                    if ino in deleted or ino in dirs_del:
+                        if names.get(ino, (-1,))[0] <= rank:
+                            names[ino] = (rank, nm, dn)
+                        if ino in dirs_del and ino not in dinfo:
+                            dinfo[ino] = (nm, dn)
+
+        seen_dirs, queue_ = {2}, [2]
+        while queue_ and not stop.is_set():
+            dn = queue_.pop()
+            ino = self.inode(dn)
+            if u16(ino, 0) & 0xF000 != 0x4000 or not u16(ino, 0x1A):
+                continue
+            read_dir(dn, self.block_map(ino), 1)
+            if len(seen_dirs) % 256 == 0:
+                progress(len(seen_dirs))
+        # defterdeki klasör blokları (sıraya göre; yenisi öncekini geçer)
+        for seq, pb, d in sorted(dcopies, key=lambda x: x[0]):
+            dn = owner.get(pb)
+            for ino, nm, ft in d[0]:
+                if nm == "." and dn is None:
+                    dn = ino
+            if dn is None:
+                continue
+            for ino, nm, ft in d[0] + d[1]:
+                if nm in (".", ".."):
+                    if nm == ".." and dn not in dinfo:
+                        dinfo[dn] = ("?", ino)
+                    continue
+                if ino in deleted or ino in dirs_del:
+                    names[ino] = (2, nm, dn)
+                if ft == 2 and (ino not in dinfo or dinfo[ino][0] == "?"):
+                    dinfo[ino] = (nm, dn)
+        # silinen klasörlerin bloklarındaki girişler
+        for dn, cur in dirs_del.items():
+            if stop.is_set():
+                break
+            c = before(dn, cur)
+            if c is not None:
+                read_dir(dn, self.block_map(c), 0)
+        for dn in list(names):
+            if dn in dirs_del and dn not in dinfo or dinfo.get(dn, ("",))[0] == "?":
+                _, nm, par = names[dn]
+                dinfo[dn] = (nm, par)
+
+        cache = {}
+
+        def path_of(dn, depth=0):
+            if dn == 2:
+                return ""
+            if dn in cache:
+                return cache[dn]
+            i = dinfo.get(dn)
+            if i is None or i[0] == "?" or depth > 64 or i[1] == dn:
+                p = "/Kayıp klasör %d" % dn
+            else:
+                p = path_of(i[1], depth + 1) + "/" + i[0]
+            cache[dn] = p
+            return p
+
+        out = []
+        for n, cur in sorted(deleted.items()):
+            if stop.is_set():
+                break
+            notes, status = [], ST_OK
+            c = before(n, cur)
+            m = self.block_map(c) if c is not None else None
+            if m:
+                size = u32(c, 4) | (u32(c, 0x6C) << 32)
+                mtime = u32(c, 0x10)
+                notes.append("Boyutu ve blok listesi kayıt defterindeki (journal) kopyasından")
+            else:
+                m = self.block_map(cur, deleted=True)
+                if not m:
+                    continue
+                size, mtime = None, u32(cur, 0x10)
+            if size == 0:
+                continue
+            span = max(lb + ln for lb, _, ln, _ in m) * self.bs
+            if size is None or size > span + self.bs:
+                fake = make_found(extents=self._layout(m, span), size=span, origin="fs")
+                v = _FoundVolume(fake, self.vol.src)
+                res = identify(v, 0) if m[0][0] == 0 else None
+                if res and res.get("size") and res["size"] <= span:
+                    size = res["size"]
+                    notes.append("Boyutu içerikten bulundu")
+                else:
+                    size = trim_zeros(v, 0, span)
+                    status = ST_PARTIAL
+                    notes.append("Boyut tahmini (blok listesi diskte kalmış, boyut silinmiş)")
+            if any(self.used(pb + k) for _, pb, ln, uninit in m if not uninit
+                   for k in range(0, ln, max(1, ln // 64))):
+                status = ST_OVERWRITTEN
+                notes.append("blokların bir kısmı başka dosyaya verilmiş")
+            ext = self._layout(m, size)
+            nm = names.get(n)
+            if nm:
+                fname, path = nm[1], path_of(nm[2])
+            else:
+                head = make_found(extents=ext, size=size, origin="fs")
+                res = identify(_FoundVolume(head, self.vol.src), 0)
+                e = res["ext"] if res else "bin"
+                fname = safe_name(res["name"]) if res and res.get("name") else "inode_%d" % n
+                if not fname.lower().endswith("." + e):
+                    fname += "." + e
+                path = "/" + UNNAMED_DIR
+                notes.append("Adı bulunamadı (inode %d)" % n)
+            out.append(dict(name=fname, dir=path, size=size, ext=ext_of(fname), extents=ext,
+                            mtime=mtime if 315532800 < mtime < 4102444800 else None, status=status,
+                            offset=next((o for o, _ in ext if o is not None), None), note=" · ".join(notes)))
+        return out
+
+
+class _FoundVolume:
+    """Bulunan (parçalı) dosyayı Volume gibi okumak için: identify / trim_zeros."""
+
+    def __init__(self, f, src):
+        self.f, self.src, self.start, self.size, self.label = f, src, 0, f.size, ""
+
+    def read(self, off, n):
+        return read_range(self.f, self.src, off, n) if 0 <= off < self.size else b""
+
+    def drop(self, off, n):
+        pass
 
 
 def detect_fs(vol):
@@ -2607,8 +3422,18 @@ def run_scan(req, emit, stop):
     SOURCES[req["source"]] = src
     tick_stop = threading.Event()
     threading.Thread(target=SESSION.ticker, args=(emit, tick_stop), daemon=True).start()
+    ORPHAN_MOOV.clear()
     try:
         _run_scan_body(req, emit, stop, src, quick, deep, loaded, skip)
+        if deep and ORPHAN_MOOV and not stop.is_set():
+            emit("phase", text="Parçalı videolar birleştiriliyor", fraction=None)
+            try:
+                n = rebuild_bifragment(src, emit, stop)
+            except Exception as e:
+                n = 0
+                emit("warning", message="Parçalı video birleştirme hatası: %s" % e)
+            if n:
+                emit("warning", message="%d parçalı video birleştirildi (adlarında \"birleştirildi\" yazar)." % n)
     finally:
         tick_stop.set()
     SESSION.complete = not stop.is_set()
@@ -2656,6 +3481,21 @@ def _run_scan_body(req, emit, stop, src, quick, deep, loaded, skip):
                 emit("warning", message="%s okunamadı (%s); yalnızca derin tarama yapılacak." % (kind, e))
         label = (fs.label if fs else "") or ""
         kind = fs.kind if fs else kind
+        if fs and fs.kind == "NTFS":
+            try:
+                snaps = vss_snapshots(v)
+            except Exception:
+                snaps = None
+            if snaps:
+                emit("warning", message=(
+                    "%s bölümünde %d Windows gölge kopyası (geri yükleme noktası) var: %s. Silinen "
+                    "dosyaların eski hâlleri bunların içinde olabilir; bu uygulama gölge kopyaların "
+                    "içini okuyamıyor. Okumak için: 'sudo apt install libvshadow-utils', sonra "
+                    "'sudo vshadowmount -X allow_other <bölüm aygıtı> <boş klasör>' ve buradan "
+                    "'Disk görüntüsü aç…' ile o klasördeki vss1, vss2… dosyalarını tarayın.") % (
+                    label or kind, len(snaps), ", ".join(
+                        time.strftime("%d.%m.%Y", time.localtime(x["created"])) if x["created"] else "?"
+                        for x in snaps)))
         if v.label == "Bölümlenmemiş alan":
             root = v.label
         else:
@@ -2685,7 +3525,7 @@ def _run_scan_body(req, emit, stop, src, quick, deep, loaded, skip):
                     it["status"] = content_status(it["ext"], head)
                 elif it.get("data") is not None and it.get("status") == ST_OK:
                     it["status"] = content_status(it["ext"], it["data"][:4096])
-                if not FILTER.in_folder(it.get("dir")):
+                if not FILTER.in_folder(it.get("orig_dir", it.get("dir"))):
                     continue
                 f = make_found(root=root, origin="fs", **it)
                 ok, dims = FILTER.keep(f.ext, f.size or 0, lambda n, f=f: read_range(f, src, 0, n))
@@ -2970,6 +3810,8 @@ def do_recover(req, emit, cancel):
             emit("rec_progress", fraction=min(1.0, done[0] / total))
 
     first_path = None
+    verify = req.get("verify", True)
+    corrupt, verified = [], 0
     for f in items:
         if cancel.is_set():
             break
@@ -2980,11 +3822,25 @@ def do_recover(req, emit, cancel):
             write_found(f, p, uid, gid, src, prog)
             ok += 1
             first_path = first_path or p
+            if verify and (f.ext or "").lower() in VERIFIERS and f.status != ST_ENCRYPTED:
+                # yazılan dosya denetlenir (az önce yazıldı: çoğu sayfa önbelleğinde)
+                with open(p, "rb") as vf:
+                    def rd(o, n, vf=vf):
+                        vf.seek(o)
+                        return vf.read(n)
+                    st, why = verify_reader(f.ext, rd, f.size)
+                apply_verdict(f, st, why)
+                emit("verified", id=f.id, status=f.status, chk=why)
+                if st == ST_CORRUPT:
+                    corrupt.append(f.name)
+                elif st == ST_VERIFIED:
+                    verified += 1
         except OSError as e:
             failed += 1
             if len(errors) < 20:
                 errors.append("%s: %s" % (f.name, e.strerror or e))
     emit("rec_done", ok=ok, failed=failed, errors=errors, dest=dest, path=first_path,
+         verified=verified, corrupt=corrupt[:200], corrupt_n=len(corrupt),
          preview=bool(req.get("preview")), id=ids[0] if req.get("preview") and ids else None,
          cancelled=cancel.is_set())
 
@@ -3295,6 +4151,1390 @@ def read_range(f, src, off, n):
     return data + bytes(n - len(data)) if len(data) < n else data
 
 
+# ───────────────────────────── doğrulama (yapı denetimi) ─────────────────────────────
+# Kurtarılan dosyanın yapısı baştan sona yürünür: JPEG işaretçileri ve sıkıştırılmış verideki geçersiz
+# baytlar, PNG/ZIP/gzip sağlama toplamları (CRC) ve açılması, MP4'te her örneğin (karenin) diskte
+# yeri ve H.264/HEVC NAL yapısı, MP3 çerçeve zinciri, PDF xref tablosu. Saf Python: motor root
+# çalıştığı için resim/video çözücüsü (C kütüphanesi) güvenilmeyen veriyle burada çalıştırılmaz.
+
+
+class Bad(Exception):
+    def __init__(self, why, at=None):
+        super().__init__(why)
+        self.why, self.at = why, at
+
+
+class VReader:
+    """Doğrulayıcılar için okuma: 1 MB'lık pencere önbelleği; dosya sonunu aşan okuma = kesik dosya."""
+
+    def __init__(self, rd, size):
+        self.rd, self.size = rd, size
+        self.base, self.buf = 0, b""
+
+    def get(self, off, n):
+        if off < 0 or n < 0 or off + n > self.size:
+            raise Bad("dosya kesik: yapı dosyanın sonundan sonra da sürüyor", min(max(off, 0), self.size))
+        b = self.base
+        if b <= off and off + n <= b + len(self.buf):
+            return self.buf[off - b:off - b + n]
+        if n >= MB:
+            return self.rd(off, n)
+        self.base, self.buf = off, self.rd(off, min(MB, self.size - off))
+        return self.buf[:n]
+
+
+ZERO4K = bytes(4096)
+
+
+def chk_jpeg(r):
+    if r.get(0, 3) != b"\xff\xd8\xff":
+        raise Bad("JPEG başlığı yok", 0)
+    pos, scans = 2, 0
+    while True:
+        b = r.get(pos, 2)
+        if b[0] != 0xFF:
+            raise Bad("JPEG yapısı bozuk", pos)
+        m = b[1]
+        if m == 0xFF:
+            pos += 1
+            continue
+        if m == 0xD9:
+            if not scans:
+                raise Bad("JPEG'de görüntü verisi yok", pos)
+            return "JPEG yapısı baştan sona sağlam (%d tarama, bitiş işareti yerinde)" % scans
+        if 0xD0 <= m <= 0xD7 or m == 0x01:
+            pos += 2
+            continue
+        if m < 0xC0 or m == 0xD8:
+            raise Bad("JPEG'in içinde başka veri" if m == 0xD8 else "JPEG yapısı bozuk", pos)
+        ln = struct.unpack(">H", r.get(pos + 2, 2))[0]
+        if ln < 2:
+            raise Bad("JPEG yapısı bozuk", pos)
+        pos += 2 + ln
+        if m == 0xDA:
+            pos = _jpeg_entropy(r, pos)
+            scans += 1
+
+
+def _jpeg_entropy(r, p):
+    """Sıkıştırılmış görüntü verisi: 0xFF'ten sonra yalnızca 00, RST ya da bir işaretçi gelebilir;
+    4 KB sıfır görüntü verisinde olmaz (silinmiş / TRIM / başka dosya)."""
+    while True:
+        n = min(MB, r.size - p)
+        if n <= 1:
+            raise Bad("JPEG kesik: bitiş işareti yok", r.size)
+        chunk = r.get(p, n)
+        z = chunk.find(ZERO4K)
+        lim = n - 1 if z < 0 else z
+        i = chunk.find(b"\xff", 0, lim)
+        while i >= 0:
+            nb = chunk[i + 1]
+            if nb != 0 and nb != 0xFF and not 0xD0 <= nb <= 0xD7:
+                if nb < 0xC0 and nb != 0x01:
+                    raise Bad("JPEG görüntü verisi bozuk (başka veri)", p + i)
+                return p + i
+            i = chunk.find(b"\xff", i + 1, lim)
+        if z >= 0:
+            raise Bad("JPEG görüntü verisi sıfırlarla dolu (silinmiş / üzerine yazılmış)", p + z)
+        p += n - 1
+
+
+def chk_png(r):
+    if r.get(0, 8) != b"\x89PNG\r\n\x1a\n":
+        raise Bad("PNG başlığı yok", 0)
+    pos, d, idat = 8, zlib.decompressobj(), 0
+    while True:
+        h = r.get(pos, 8)
+        ln, typ = struct.unpack(">I4s", h)
+        if ln > 1 << 31 or not typ.isalpha():
+            raise Bad("PNG parça yapısı bozuk", pos)
+        crc = zlib.crc32(typ)
+        o, rem = pos + 8, ln
+        while rem:
+            k = min(rem, MB)
+            data = r.get(o, k)
+            crc = zlib.crc32(data, crc)
+            if typ == b"IDAT":
+                try:
+                    d.decompress(data, MB)
+                    while d.unconsumed_tail:
+                        d.decompress(d.unconsumed_tail, MB)
+                except zlib.error:
+                    raise Bad("PNG görüntü verisi açılamıyor (bozuk)", o)
+            o += k
+            rem -= k
+        if struct.unpack(">I", r.get(o, 4))[0] != crc & 0xFFFFFFFF:
+            raise Bad("PNG sağlama toplamı (CRC) tutmuyor: %s parçası bozuk" % typ.decode(), pos)
+        idat += typ == b"IDAT"
+        if typ == b"IEND":
+            if not idat or not d.eof:
+                raise Bad("PNG görüntü verisi eksik", pos)
+            return "PNG: tüm parçaların sağlama toplamı tutuyor, görüntü verisi açılıyor"
+        pos = o + 4
+
+
+def chk_gif(r):
+    h = r.get(0, 13)
+    if h[:6] not in (b"GIF87a", b"GIF89a"):
+        raise Bad("GIF başlığı yok", 0)
+    pos = 13 + (3 << ((h[10] & 7) + 1) if h[10] & 0x80 else 0)
+    frames = 0
+
+    def blocks(p):
+        while True:
+            n = r.get(p, 1)[0]
+            p += 1
+            if not n:
+                return p
+            p += n
+
+    while True:
+        c = r.get(pos, 1)[0]
+        if c == 0x3B:
+            if not frames:
+                raise Bad("GIF'te kare yok", pos)
+            return "GIF yapısı sağlam (%d kare, bitiş işareti yerinde)" % frames
+        if c == 0x21:
+            pos = blocks(pos + 2)
+        elif c == 0x2C:
+            d = r.get(pos, 10)
+            pos += 10 + (3 << ((d[9] & 7) + 1) if d[9] & 0x80 else 0)
+            if r.get(pos, 1)[0] > 12:
+                raise Bad("GIF görüntü verisi bozuk", pos)
+            pos = blocks(pos + 1)
+            frames += 1
+        else:
+            raise Bad("GIF yapısı bozuk (başka veri)", pos)
+
+
+def chk_zip(r):
+    """ZIP ve ZIP tabanlı belgeler (docx, xlsx, odt…): merkez dizin, her girdinin açılması ve CRC'si."""
+    tail_off = max(0, r.size - 65558)
+    tail = r.get(tail_off, r.size - tail_off)
+    e = tail.rfind(b"PK\x05\x06")
+    if e < 0:
+        raise Bad("ZIP dizini (sondaki) yok: dosya kesik ya da sonu üzerine yazılmış", r.size)
+    eo = tail_off + e
+    n, cd_size, cd_off = struct.unpack_from("<HII", tail, e + 10)
+    if 0xFFFFFFFF in (cd_size, cd_off) or n == 0xFFFF:
+        loc = r.get(eo - 20, 20)
+        if loc[:4] != b"PK\x06\x07":
+            raise Bad("ZIP64 dizini bulunamadı", eo)
+        z = r.get(struct.unpack_from("<Q", loc, 8)[0], 56)
+        if z[:4] != b"PK\x06\x06":
+            raise Bad("ZIP64 dizini bozuk", eo)
+        n, cd_size, cd_off = struct.unpack_from("<QQQ", z, 32)
+    shift = eo - cd_size - cd_off  # başına veri eklenmiş (SFX) arşivler
+    cd = r.get(cd_off + shift, cd_size)
+    p, checked = 0, 0
+    for _ in range(n):
+        if cd[p:p + 4] != b"PK\x01\x02":
+            raise Bad("ZIP merkez dizini bozuk", cd_off + shift + p)
+        flags, method = struct.unpack_from("<HH", cd, p + 8)
+        crc, csize, usize = struct.unpack_from("<III", cd, p + 16)
+        nl, xl, cl = struct.unpack_from("<HHH", cd, p + 28)
+        lho = struct.unpack_from("<I", cd, p + 42)[0]
+        name = cd[p + 46:p + 46 + nl].decode("utf-8", "replace")
+        x, xe = p + 46 + nl, p + 46 + nl + xl
+        while x + 4 <= xe:  # ZIP64 ek alanı
+            hid, hl = struct.unpack_from("<HH", cd, x)
+            if hid == 1:
+                q = x + 4
+                if usize == 0xFFFFFFFF:
+                    usize, q = struct.unpack_from("<Q", cd, q)[0], q + 8
+                if csize == 0xFFFFFFFF:
+                    csize, q = struct.unpack_from("<Q", cd, q)[0], q + 8
+                if lho == 0xFFFFFFFF:
+                    lho = struct.unpack_from("<Q", cd, q)[0]
+            x += 4 + hl
+        p = xe + cl
+        lh = r.get(lho + shift, 30)
+        if lh[:4] != b"PK\x03\x04":
+            raise Bad("ZIP girdisi yerinde değil: %s" % name, lho + shift)
+        o = lho + shift + 30 + struct.unpack_from("<H", lh, 26)[0] + struct.unpack_from("<H", lh, 28)[0]
+        if flags & 1 or method not in (0, 8):  # şifreli ya da başka sıkıştırma: yalnızca yeri denetlenir
+            r.get(o + csize - 1, 1) if csize else None
+            continue
+        d = zlib.decompressobj(-15) if method == 8 else None
+        c, rem, got = 0, csize, 0
+        try:
+            while rem:
+                k = min(rem, MB)
+                data = r.get(o, k)
+                if d:
+                    out = d.decompress(data, 4 * MB)
+                    while True:
+                        c, got = zlib.crc32(out, c), got + len(out)
+                        if not d.unconsumed_tail:
+                            break
+                        out = d.decompress(d.unconsumed_tail, 4 * MB)
+                else:
+                    c, got = zlib.crc32(data, c), got + len(data)
+                o += k
+                rem -= k
+            if d:
+                out = d.flush()
+                c, got = zlib.crc32(out, c), got + len(out)
+        except zlib.error:
+            raise Bad("ZIP girdisi açılamıyor: %s" % name, o)
+        if c & 0xFFFFFFFF != crc or got != usize:
+            raise Bad("ZIP girdisinin sağlama toplamı tutmuyor: %s" % name, o)
+        checked += 1
+    return "Arşiv yapısı sağlam: %d girdinin hepsi açılıyor, sağlama toplamları tutuyor" % checked
+
+
+def chk_gzip(r):
+    d, o = zlib.decompressobj(31), 0
+    try:
+        while o < r.size and not d.eof:
+            k = min(MB, r.size - o)
+            d.decompress(r.get(o, k), 4 * MB)
+            while d.unconsumed_tail:
+                d.decompress(d.unconsumed_tail, 4 * MB)
+            o += k
+    except zlib.error:
+        raise Bad("gzip verisi açılamıyor ya da sağlama toplamı tutmuyor", o)
+    if not d.eof:
+        raise Bad("gzip kesik", r.size)
+    return "gzip: açılıyor, sağlama toplamı (CRC) tutuyor"
+
+
+def chk_mp3(r):
+    pos = 0
+    h = r.get(0, 10) if r.size >= 10 else b""
+    if h[:3] == b"ID3":
+        pos = 10 + ((h[6] & 127) << 21 | (h[7] & 127) << 14 | (h[8] & 127) << 7 | (h[9] & 127))
+        pos += 10 if h[5] & 0x10 else 0
+        while pos < r.size and r.get(pos, 1) == b"\0":  # ID3 dolgusu
+            pos += 1
+    end = r.size
+    if end >= 128 and r.get(end - 128, 3) == b"TAG":
+        end -= 128
+    frames = 0
+    while pos + 4 <= end:
+        ln = mp3_frame_len(r.get(pos, 4))
+        if not ln:
+            rest = r.get(pos, min(end - pos, 64))
+            if frames and (rest[:8] == b"APETAGEX" or rest[:6] == b"LYRICS"):
+                break  # sondaki etiket
+            if frames and not rest.strip(b"\0"):
+                q = pos  # sıfırlar: dosyanın sonuna kadar sürüyorsa boşluk, sonra veri varsa bozulma
+                while q < end:
+                    k = min(MB, end - q)
+                    if r.get(q, k).strip(b"\0"):
+                        raise Bad("MP3'ün ortası sıfırlarla dolu (silinmiş / üzerine yazılmış)", pos)
+                    q += k
+                break
+            if not frames:
+                raise Bad("MP3 çerçevesi bulunamadı (Layer III değil ya da baş bozuk)", pos)
+            raise Bad("MP3 çerçeve zinciri kopuyor (başka veri)", pos)
+        if pos + ln > end:
+            raise Bad("MP3 kesik: son çerçeve eksik", pos)
+        if frames % 64 == 0 and r.get(pos + 4, min(ln - 4, 512)) == bytes(min(ln - 4, 512)) and ln > 200:
+            # ses verisi tamamen sıfırsa (sessiz kısımlar bile sıfır değildir) silinmiştir
+            if r.get(pos, ln)[36:] == bytes(ln - 36):
+                raise Bad("MP3 ses verisi sıfırlarla dolu (silinmiş)", pos)
+        pos += ln
+        frames += 1
+    if not frames:
+        raise Bad("MP3 çerçevesi yok", pos)
+    return "MP3: %d çerçevenin zinciri baştan sona sağlam" % frames
+
+
+def chk_pdf(r):
+    head = r.get(0, min(1024, r.size))
+    if b"%PDF-" not in head:
+        raise Bad("PDF başlığı yok", 0)
+    to = max(0, r.size - 2048)
+    tail = r.get(to, r.size - to)
+    if b"%%EOF" not in tail:
+        raise Bad("PDF kesik: bitiş (%%EOF) yok", r.size)
+    m = list(re.finditer(rb"startxref\s+(\d+)", tail))
+    if not m:
+        raise Bad("PDF'te çapraz başvuru (startxref) yok", r.size)
+    x = int(m[-1].group(1))
+    if x >= r.size:
+        raise Bad("PDF çapraz başvurusu dosyanın dışını gösteriyor (kesik)", r.size)
+    t = r.get(x, min(64, r.size - x))
+    if re.match(rb"\s*\d+\s+\d+\s+obj", t):
+        return "PDF: bitiş ve çapraz başvuru akışı yerinde (nesneler sıkıştırılmış, tek tek denetlenmedi)"
+    if not t.lstrip().startswith(b"xref"):
+        raise Bad("PDF çapraz başvuru tablosu yerinde değil", x)
+    p = x + t.index(b"xref") + 4
+    checked = 0
+    while True:
+        h = r.get(p, min(64, r.size - p))
+        mm = re.match(rb"\s*(\d+)\s+(\d+)\s*?\r?\n?", h)
+        if not mm or h.lstrip().startswith(b"trailer"):
+            break
+        first, cnt = int(mm.group(1)), int(mm.group(2))
+        p += mm.end()
+        while r.get(p, 1) in b" \r\n":
+            p += 1
+        tab = r.get(p, 20 * cnt)
+        for i in range(cnt):
+            e = tab[20 * i:20 * i + 20]
+            if e[17:18] != b"n":
+                continue
+            off = int(e[:10])
+            if checked < 20000:
+                s = r.get(off, min(40, r.size - off)) if off < r.size else b""
+                if not re.match(rb"\s*%d\s+\d+\s+obj" % (first + i), s):
+                    raise Bad("PDF nesnesi %d yerinde değil (bozuk / üzerine yazılmış)" % (first + i), off)
+                checked += 1
+        p += 20 * cnt
+    return "PDF: %d nesnenin hepsi yerinde, bitiş işareti var" % checked
+
+
+# ── MP4 / MOV ──
+
+MP4_CONTAINERS = {b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts", b"dinf"}
+
+
+def mp4_boxes(buf, a, b):
+    """[a, b) aralığındaki kutular: (tür, içerik başı, içerik sonu)."""
+    p = a
+    while p + 8 <= b:
+        sz, typ = struct.unpack_from(">I4s", buf, p)
+        hl = 8
+        if sz == 1:
+            sz, hl = struct.unpack_from(">Q", buf, p + 8)[0], 16
+        elif sz == 0:
+            sz = b - p
+        if sz < hl or p + sz > b:
+            return
+        yield typ, p + hl, p + sz
+        p += sz
+
+
+def mp4_top(r):
+    """Üst düzey kutular: [(tür, başlangıç, boyut)]; yapı bozuksa Bad."""
+    out, pos = [], 0
+    while pos + 8 <= r.size:
+        h = r.get(pos, 16 if pos + 16 <= r.size else 8)
+        sz, typ = struct.unpack_from(">I4s", h)
+        if sz == 1:
+            sz = struct.unpack_from(">Q", h, 8)[0]
+        elif sz == 0:
+            sz = r.size - pos
+        if sz < 8 or not all(32 <= c < 127 for c in typ):
+            if out and not h.strip(b"\0"):
+                break  # sondaki sıfırlar (derin taramanın boyut tahmini)
+            raise Bad("MP4 kutu yapısı bozuk", pos)
+        out.append((typ, pos, sz))
+        if pos + sz > r.size:
+            break
+        pos += sz
+    return out
+
+
+def mp4_tracks(moov):
+    """moov içeriği → izler: dict(kind, codec, nal (uzunluk alanı baytı ya da 0), samples=[(ofset, boyut)],
+    timescale, duration, stsd (ham))."""
+    tracks = []
+    for typ, a, b in mp4_boxes(moov, 0, len(moov)):
+        if typ != b"trak":
+            continue
+        t = dict(kind=None, codec=None, nal=0, sizes=[], chunks=[], stsc=[], timescale=0, duration=0,
+                 stsd=None, sync=None)
+
+        def walk(a, b):
+            for ty, x, y in mp4_boxes(moov, a, b):
+                if ty in MP4_CONTAINERS:
+                    walk(x, y)
+                elif ty == b"hdlr":
+                    t["kind"] = moov[x + 8:x + 12].decode("latin-1")
+                elif ty == b"mdhd":
+                    if moov[x] == 1:
+                        t["timescale"], t["duration"] = struct.unpack_from(">IQ", moov, x + 20)
+                    else:
+                        t["timescale"], t["duration"] = struct.unpack_from(">II", moov, x + 12)
+                elif ty == b"stsd":
+                    t["stsd"] = moov[x:y]
+                    if y - x >= 16:
+                        t["codec"] = moov[x + 12:x + 16].decode("latin-1")
+                        e_end = x + 8 + struct.unpack_from(">I", moov, x + 8)[0]
+                        for cy, cx, cz in mp4_boxes(moov, x + 8 + 86, min(e_end, y)):
+                            if cy == b"avcC" and cz - cx > 5:
+                                t["nal"] = (moov[cx + 4] & 3) + 1
+                            elif cy == b"hvcC" and cz - cx > 22:
+                                t["nal"] = (moov[cx + 21] & 3) + 1
+                elif ty == b"stsz":
+                    ss, n = struct.unpack_from(">II", moov, x + 4)
+                    t["sizes"] = [ss] * n if ss else list(struct.unpack_from(">%dI" % n, moov, x + 12))
+                elif ty == b"stco":
+                    n = struct.unpack_from(">I", moov, x + 4)[0]
+                    t["chunks"] = list(struct.unpack_from(">%dI" % n, moov, x + 8))
+                elif ty == b"co64":
+                    n = struct.unpack_from(">I", moov, x + 4)[0]
+                    t["chunks"] = list(struct.unpack_from(">%dQ" % n, moov, x + 8))
+                elif ty == b"stss":
+                    n = struct.unpack_from(">I", moov, x + 4)[0]
+                    t["sync"] = [v - 1 for v in struct.unpack_from(">%dI" % n, moov, x + 8)]
+                elif ty == b"stsc":
+                    n = struct.unpack_from(">I", moov, x + 4)[0]
+                    t["stsc"] = [struct.unpack_from(">II", moov, x + 8 + 12 * i) for i in range(n)]
+        walk(a, b)
+        samples, si, sizes, stsc = [], 0, t["sizes"], t["stsc"]
+        k = 0
+        for ci, co in enumerate(t["chunks"], 1):
+            while k + 1 < len(stsc) and stsc[k + 1][0] <= ci:
+                k += 1
+            spc = stsc[k][1] if stsc else 1
+            for _ in range(spc):
+                if si >= len(sizes):
+                    break
+                samples.append((co, sizes[si]))
+                co += sizes[si]
+                si += 1
+        t["samples"] = samples
+        tracks.append(t)
+    return tracks
+
+
+NAL_FORBIDDEN = re.compile(rb"\x00\x00[\x00-\x02]")
+
+
+def nal_ok(r, off, size, nl, hevc, deep=False):
+    """Bir video örneği (kare) uzunluk önekli NAL birimlerinden oluşmalı ve tam dolmalı. deep: NAL
+    içeriği de okunur; H.264/HEVC'de "öykünme önleme" yüzünden içerikte 00 00 00/01/02 olamaz
+    (sıfırlanmış ya da araya başka veri girmiş kare)."""
+    p, end, n = off, off + size, 0
+    if size >= 4096 and r.get(off, 4096) == ZERO4K:
+        return False
+    data = r.get(off, size) if deep else None
+    while p < end:
+        if p + nl + 1 > end:
+            return False
+        h = r.get(p, nl + 2)
+        ln = int.from_bytes(h[:nl], "big")
+        if ln == 0 or p + nl + ln > end or h[nl] & 0x80:
+            return False
+        if hevc:
+            if (h[nl] >> 1) & 0x3F > 47 or not h[nl + 1] & 7:
+                return False
+        elif not 1 <= h[nl] & 0x1F <= 23:
+            return False
+        if data is not None:
+            a = p - off + nl
+            if NAL_FORBIDDEN.search(data, a, a + ln):
+                return False
+        p += nl + ln
+        n += 1
+    return n > 0
+
+
+def chk_mp4(r):
+    top = mp4_top(r)
+    moov = next(((p, s) for t, p, s in top if t == b"moov"), None)
+    if moov is None:
+        raise Bad("moov (video dizini) yok: oynatılamaz; onarım için aynı cihazdan bir örnek video gerekir",
+                  None)
+    if moov[0] + moov[1] > r.size:
+        raise Bad("moov kesik", r.size)
+    if moov[1] > 256 * MB:
+        raise Bad("moov anormal büyük", moov[0])
+    m = r.get(moov[0], moov[1])
+    hl = 16 if struct.unpack_from(">I", m)[0] == 1 else 8
+    tracks = mp4_tracks(m[hl:])
+    if not any(t["samples"] for t in tracks):
+        raise Bad("MP4 dizininde örnek yok", moov[0])
+    worst = None
+    total = 0
+    for t in tracks:
+        s = t["samples"]
+        total += len(s)
+        if not s:
+            continue
+        inside = sum(1 for o, z in s if o + z <= r.size)
+        if inside < len(s):
+            first_out = next(i for i, (o, z) in enumerate(s) if o + z > r.size)
+            raise Bad("video kesik: %s izinin yalnızca %%%d kadarı dosyada" % (t["kind"] or "?",
+                                                                                first_out * 100 // len(s)),
+                      s[first_out][0])
+        n = len(s)
+        if t["kind"] == "vide" and t["nal"]:
+            hevc = t["codec"] in ("hvc1", "hev1")
+            step = max(1, n // 3000)
+            # içeriği de okunan kareler: toplam en çok ~64 MB
+            avg = max(1, sum(z for _, z in s[::step]) // max(1, len(s[::step])))
+            dstep = max(step, n * avg // (64 * MB) + 1)
+            prev = 0
+            for i in range(0, n, step):
+                deep = i % dstep < step
+                if not nal_ok(r, s[i][0], s[i][1], t["nal"], hevc, deep):
+                    j = prev
+                    while j < i and nal_ok(r, s[j][0], s[j][1], t["nal"], hevc, deep):
+                        j += 1
+                    if worst is None or s[j][0] < worst[0]:
+                        worst = (s[j][0], j * 100 // n)
+                    break
+                prev = i
+        else:  # ses vb.: yalnızca tamamen sıfırlanmış örnekler yakalanabilir
+            for i in range(0, n, max(1, n // 3000)):
+                o, z = s[i]
+                if z >= 64 and r.get(o, min(z, 4096)) == bytes(min(z, 4096)):
+                    if worst is None or o < worst[0]:
+                        worst = (o, i * 100 // n)
+                    break
+    if worst:
+        raise Bad("veri, videonun yaklaşık %%%d noktasından sonra bozuk (başka veri ya da sıfır)" % worst[1],
+                  worst[0])
+    kinds = ", ".join(sorted({t["kind"] or "?" for t in tracks}))
+    return "MP4/MOV: dizin sağlam, %d örneğin hepsi dosyanın içinde (%s); görüntü verisi denetlendi" % (
+        total, kinds)
+
+
+# ───────────────────────────── video onarımı ─────────────────────────────
+# 1) İki parçalı video: kamera/telefon videoyu yazarken veri (mdat) bir yere, dizin (moov) dosyanın
+#    sonuna yazılır. Disk parçalıysa derin tarama başlığı + verinin başını bulur ama dizini bulamaz
+#    (ST_PARTIAL); dizin ise diskte başka yerde "tek başına moov" olarak durur. Dizindeki örnek
+#    (kare) ofsetleri başlıktaki mdat ile eşleşirse ikisi birleştirilir; aradaki kopma noktası
+#    karelerin NAL yapısıyla bulunur.
+# 2) Örnek videoyla onarım (untrunc benzeri): dizini hiç yazılmamış videoda (kayıt yarıda kesilmiş,
+#    dizin üzerine yazılmış) mdat'taki H.264/HEVC NAL birimleri tek tek ayıklanır, aynı cihazın sağlam
+#    bir videosundan alınan ayarlarla (SPS/PPS) ffmpeg ile yeniden MP4 yapılır. Ses kurtarılmaz.
+
+ORPHAN_MOOV = {}  # derin taramada tek başına bulunan moov kutuları: mutlak ofset → (boyut, küme hizası)
+
+
+def mp4_video_track(tracks):
+    for t in tracks:
+        if t["kind"] == "vide" and t["nal"] and t["samples"]:
+            return t
+    return None
+
+
+def param_sets(t):
+    """İzin avcC/hvcC kutusundaki parametre kümeleri (VPS/SPS/PPS) → [NAL baytları]."""
+    st = t.get("stsd") or b""
+    if len(st) < 16:
+        return []
+    e_end = min(len(st), 8 + struct.unpack_from(">I", st, 8)[0])
+    out = []
+    for typ, a, b in mp4_boxes(st, 8 + 86, e_end):
+        c = st[a:b]
+        try:
+            if typ == b"avcC":
+                p, n = 6, c[5] & 31
+                for _ in range(n):
+                    ln = struct.unpack_from(">H", c, p)[0]
+                    out.append(c[p + 2:p + 2 + ln])
+                    p += 2 + ln
+                n, p = c[p], p + 1
+                for _ in range(n):
+                    ln = struct.unpack_from(">H", c, p)[0]
+                    out.append(c[p + 2:p + 2 + ln])
+                    p += 2 + ln
+            elif typ == b"hvcC":
+                p = 23
+                for _ in range(c[22]):
+                    cnt = struct.unpack_from(">H", c, p + 1)[0]
+                    p += 3
+                    for _ in range(cnt):
+                        ln = struct.unpack_from(">H", c, p)[0]
+                        out.append(c[p + 2:p + 2 + ln])
+                        p += 2 + ln
+        except (struct.error, IndexError):
+            pass
+    return [x for x in out if x]
+
+
+def rebuild_bifragment(src, emit, stop, root_of=None):
+    """Derin tarama sonunda: dizini (moov) olmayan videolar ile tek başına bulunan dizinleri eşleştirir,
+    birleşenleri yeni dosya olarak listeler. Bulunan sayısı."""
+    if not ORPHAN_MOOV or src is None:
+        return 0
+    moovs = []
+    for off, (sz, align) in sorted(ORPHAN_MOOV.items()):
+        try:
+            m = src.read(off, sz)
+            hl = 16 if struct.unpack_from(">I", m)[0] == 1 else 8
+            tracks = mp4_tracks(m[hl:])
+        except Exception:
+            continue
+        t = mp4_video_track(tracks)
+        allsm = [s for tr in tracks for s in tr["samples"]]
+        if t is None or not allsm:
+            continue
+        moovs.append((off, sz, min(o for o, _ in allsm), max(o + z for o, z in allsm), align))
+    if not moovs:
+        return 0
+    with _found_lock:
+        broken = [f for f in FOUND.values() if f.origin == "carve" and f.status == ST_PARTIAL
+                  and (f.ext or "") in ("mp4", "mov", "m4v", "3gp") and len(f.extents or ()) == 1]
+    made = 0
+    used = set()
+    for f in broken:
+        if stop.is_set():
+            break
+        A = f.extents[0][0]
+        try:
+            top = mp4_top(VReader(lambda o, n, A=A: src.read(A + o, n), f.size))
+        except Bad:
+            continue
+        if any(t == b"moov" for t, _, _ in top):
+            continue
+        md = next(((p, s) for t, p, s in top if t == b"mdat"), None)
+        if md is None:
+            continue
+        hl = 16 if struct.unpack(">I", src.read(A + md[0], 4))[0] == 1 else 8
+        P, E = md[0] + hl, md[0] + md[1]
+        for moff, msz, lo, hi, align in moovs:
+            if moff in used or not (P <= lo < P + MB and hi <= E and E - hi < 4 * MB):
+                continue
+            g = _splice(src, A, E, moff, msz, align, f)
+            if g is None:
+                continue
+            K, why, sure = g
+            used.add(moff)
+            ext = f.ext
+            name = os.path.splitext(f.name)[0] + " (birleştirildi)." + ext
+            ext2 = [(A, E), (moff, msz)] if K == E else [(A, K), (moff - (E - K), E - K + msz)]
+            note = ("Video birleştirildi: dizini (moov) diskte ayrı bir yerde bulundu" if K == E else
+                    "Parçalı video birleştirildi: ilk %s bir yerde, kalanı ve dizini başka yerde" % fmt_size(K))
+            if not sure:
+                note += " · kopma noktası kesin bulunamadı: birleşme yerinde birkaç karede bozulma olabilir"
+            nf = make_found(name=name, root=f.root, dir="", size=E + msz, ext=ext, mtime=f.mtime,
+                            origin="carve", status=ST_VERIFIED if sure else ST_PARTIAL, extents=ext2,
+                            offset=A, chk=why, note=note)
+            register(nf)
+            emit("file", **nf.to_event())
+            made += 1
+            break
+    return made
+
+
+def _splice(src, A, E, moff, msz, align, f):
+    """Başlık A'da (verinin başı), dizin moff'ta (önünde verinin sonu). Kopma noktası K: [0, K) A'dan,
+    [K, E) dizinin önündeki parçadan. İki parça da küme sınırında başlar. Adaylar: ileri yönde (A'dan)
+    bozulan ilk kare ile geri yönde (dizin parçasından) bozulan son kare arası; NAL yapısı ve gerekirse
+    ffmpeg ile çözme denemesi eler. (K, açıklama, kesin mi) ya da None."""
+    try:
+        m = src.read(moff, msz)
+        tracks = mp4_tracks(m[16 if struct.unpack_from(">I", m)[0] == 1 else 8:])
+    except Exception:
+        return None
+    t = mp4_video_track(tracks)
+    if t is None:
+        return None
+    s = sorted(t["samples"])
+    hevc, nl = t["codec"] in ("hvc1", "hev1"), t["nal"]
+    shift = moff - E  # dizin parçasında dosya ofseti o'nun diskteki yeri: moff - E + o
+
+    def reader(K):
+        ext = [(A, E), (moff, msz)] if K == E else [(A, K), (moff - (E - K), E - K + msz)]
+        g = make_found(extents=ext, size=E + msz, origin="carve")
+        return lambda o, n: read_range(g, src, o, n)
+
+    def rd2(o, n):
+        if shift + o < 0:
+            return bytes(n)
+        return src.read(shift + o, n)
+
+    r1, r2 = VReader(lambda o, n: src.read(A + o, n), E), VReader(rd2, E)
+    j = next((i for i, (o, z) in enumerate(s) if not nal_ok(r1, o, z, nl, hevc)), None)
+    k = next((i for i in range(len(s) - 1, -1, -1) if not nal_ok(r2, s[i][0], s[i][1], nl, hevc)), None)
+    hi = s[j][0] + s[j][1] if j is not None else E
+    lo = s[k][0] + 1 if k is not None else 1
+    cands = []
+    if (shift - A) % align == 0:
+        cands = list(range((lo + align - 1) // align * align, min(hi, E - 1) + 1, align))
+    if (moff - A) % align == 0 and hi >= E:
+        cands.append(E)
+    # pencerenin kareleri içerik dahil (00 00 0x kuralı) geçerli olmalı
+    win = [x for x in s if x[0] + x[1] > lo - 1 and x[0] < hi + 1] or s[-1:]
+    ok = []
+    for K in cands:
+        if K != E and shift + K < 0:
+            continue
+        rK = VReader(reader(K), E + msz)
+        if all(nal_ok(rK, o, z, nl, hevc, True) for o, z in win[:64]):
+            ok.append(K)
+    if not ok:
+        return None
+    sure = len(ok) == 1
+    if not sure:
+        at = next((x for x in tracks if x["kind"] == "soun" and x["codec"] == "mp4a" and x["samples"]), None)
+        best = _decode_pick(ok, reader, s, win, t, E + msz, at, align)
+        if best is not None:
+            ok, sure = [best[0]], best[1]
+    K = ok[0]
+    st, why = verify_reader("mp4", reader(K), E + msz)
+    if st != ST_VERIFIED:
+        return None
+    return K, why, sure
+
+
+DECODE_ERR = re.compile(rb"concealing|corrupt decoded frame|error while decoding|Reference \d+ >=|"
+                        rb"Invalid NAL|decode_slice_header error|illegal|out of range", re.I)
+
+
+def _decode_pick(cands, reader, s, win, t, size, at, align):
+    """Birden çok kopma noktası adayı. Puan: (1) pencere çevresindeki kareler ffmpeg ile çözülür
+    (kullanıcı yetkisiyle, veri boru üzerinden; anahtar kareden başlanır), çözme hatası az olan;
+    (2) aradaki ses (AAC) çerçevelerinin ilk baytı geçerli öğe (SCE/CPE) olan. (K, kesin mi) ya da None."""
+    hevc, nl = t["codec"] in ("hvc1", "hev1"), t["nal"]
+    w0 = s.index(win[0])
+    order = {x: i for i, x in enumerate(t["samples"])}  # dosyadaki sıra → kare sırası
+    keys = t["sync"] if t["sync"] is not None else [0]
+    k0 = max([k for k in keys if k <= order.get(s[w0], w0)] or [max(0, w0 - 30)])
+    first = min(w0, k0)  # anahtar kareden başla: önceki karelere başvurma hatası çıkmasın
+    last = min(len(s), s.index(win[-1]) + 4)
+    ps = param_sets(t)
+    uid, gid = (SESSION.uid, SESSION.gid) if os.geteuid() == 0 else (None, None)
+    a_lo, a_hi = min(cands), max(cands) + align
+    aud = [o for o, z in (at["samples"] if at else ()) if a_lo - 4096 <= o < a_hi and z >= 8]
+    scores = []
+    for K in cands[:96]:
+        r = VReader(reader(K), size)
+        err = jump = 0
+        if FFMPEG:
+            buf = bytearray(b"".join(b"\x00\x00\x00\x01" + x for x in ps))
+            for o, z in s[first:last]:
+                nal_extract(r, o, o + z, nl, hevc, buf.extend)
+            try:
+                # çöp veri çözücüyü her zaman "error" düzeyinde hataya düşürmez; hata gizleme
+                # ("concealing … errors") ve "corrupt decoded frame" info düzeyinde yazılır
+                # HEVC çözücüsü gizlemeyi bildirmez: küçük gri kareler de alınır, çöp veri karede
+                # gürültü olarak görünür (ardışık kareler arası en büyük fark sıçrar)
+                pr = run_as_user([FFMPEG, "-hide_banner", "-v", "info", "-nostdin", "-threads", "1", "-f",
+                                  "hevc" if hevc else "h264", "-i", "pipe:0", "-vf", "scale=64:36,format=gray",
+                                  "-f", "rawvideo", "pipe:1"], uid, gid, 60, data=bytes(buf))
+                err = len(DECODE_ERR.findall(pr.stderr))
+                fr = [pr.stdout[i:i + 2304] for i in range(0, len(pr.stdout) - 2303, 2304)]
+                jump = max([sum(abs(x - y) for x, y in zip(fr[i], fr[i - 1])) for i in range(1, len(fr))] or [0])
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                err = 0
+        bad_aud = sum(1 for o in aud if r.get(o, 1)[0] >> 4 not in (0, 2))
+        scores.append((err + bad_aud, jump, K))
+    scores.sort()
+    if not scores:
+        return None
+    # kesin: tek aday hatasız (gizlenen hata yok, ses çerçeveleri geçerli); hatasızlar birden çoksa
+    # kare sıçraması belirgin (%30) küçük olan
+    sure = scores[0][0] == 0 and (len(scores) == 1 or scores[1][0] > 0 or scores[0][1] * 1.3 < scores[1][1])
+    return scores[0][2], sure
+
+
+def nal_start_key(h, hevc):
+    """Kare başı NAL'inin "imzası": başlık + dilim başlığının sabit kalan ilk bitleri (H.264'te
+    first_mb_in_slice, slice_type, pps_id; HEVC'de first_slice_segment ve pps_id). Bir kayıt boyunca
+    aynı kalır; yeniden eşzamanlamada yanlış yerleri eler."""
+    return bytes((h[0], h[1], h[2] & 0xE0)) if hevc else bytes((h[0], h[1] & 0xFE))
+
+
+def _nal_cap(typ, hevc):
+    """NAL türüne göre makul en büyük uzunluk: ayar (SPS/PPS/VPS), ayraç ve SEI birimleri küçüktür;
+    yalnızca kare dilimleri büyüktür. Ses verisinde yakalanan uzun sahte "NAL"leri eler."""
+    if hevc:
+        return MB * 64 if typ <= 31 else 4096 if typ <= 34 else 16 if typ in (35, 36, 37) else 256 * 1024
+    return MB * 64 if 1 <= typ <= 5 else 4096 if typ in (7, 8, 13, 15) else 16 if typ in (9, 10, 11, 12) \
+        else 256 * 1024
+
+
+def _nal_at(r, p, end, nl, hevc, strict=False, max_len=32 * MB, starts=None):
+    """p'de geçerli bir NAL varsa uzunluğu (önek dahil), yoksa 0. strict: yeniden eşzamanlamada
+    kullanılır: karenin başı olmalı (dilimse ilk dilim; starts verilmişse NAL başlığı örnek videoda kare
+    başında görülenlerden biri), içerikte 00 00 0x olmamalı."""
+    if p + nl + 3 > end:
+        return 0
+    h = r.get(p, nl + 3)
+    ln = int.from_bytes(h[:nl], "big")
+    if ln < 3 or p + nl + ln > end or ln > max_len or h[nl] & 0x80:
+        return 0
+    if hevc:
+        typ = (h[nl] >> 1) & 0x3F
+        if typ > 40 or not h[nl + 1] & 7 or h[nl + 1] >> 3 or ln > _nal_cap(typ, True):
+            return 0
+        if strict and not (32 <= typ <= 40 or typ <= 21 and h[nl + 2] & 0x80):
+            return 0
+    else:
+        typ = h[nl] & 0x1F
+        if not 1 <= typ <= 23 or ln > _nal_cap(typ, False):
+            return 0
+        if strict and not (typ in (6, 7, 8, 9) or typ in (1, 5) and h[nl + 1] & 0x80):
+            return 0
+    if strict and starts and nal_start_key(h[nl:nl + 3], hevc) not in starts:
+        return 0
+    if strict and NAL_FORBIDDEN.search(r.get(p + nl, ln)):
+        return 0
+    return nl + ln
+
+
+def nal_extract(r, start, end, nl, hevc, write, stop=None, max_len=32 * MB, starts=None):
+    """[start, end) arasındaki uzunluk önekli NAL'ler → write(Annex-B baytları). Aradaki ses ya da
+    bozuk veri atlanır: sonraki "karenin başı" NAL'i aranır. (NAL sayısı, atlanan bayt)."""
+    p, n, skipped = start, 0, 0
+    sc = b"\x00\x00\x00\x01"
+    while p < end:
+        if stop is not None and n % 4096 == 0 and stop.is_set():
+            break
+        k = _nal_at(r, p, end, nl, hevc, max_len=max_len)
+        if k:
+            write(sc + r.get(p + nl, k - nl))
+            p += k
+            n += 1
+            continue
+        # eşzamanlama kayboldu (ses verisi ya da bozuk bölüm): aday yerler uzunluk önekinin ilk
+        # baytı 00 olan konumlar (uzunluk < 16 MB)
+        q, found = p + 1, None
+        while q < end and found is None:
+            chunk = r.get(q, min(MB, end - q))
+            i = chunk.find(b"\x00") if nl >= 3 else 0
+            while 0 <= i < len(chunk):
+                c = q + i
+                k1 = _nal_at(r, c, end, nl, hevc, True, max_len, starts)
+                if k1 and (c + k1 == end or k1 >= 64 or _nal_at(r, c + k1, end, nl, hevc, max_len=max_len)):
+                    found = c
+                    break
+                i = chunk.find(b"\x00", i + 1) if nl >= 3 else i + 1
+            q += len(chunk)
+        if found is None:
+            skipped += end - p
+            break
+        skipped += found - p
+        p = found
+    return n, skipped
+
+
+def _swallows(r, p, k, nl, hevc):
+    """Uzun bir NAL adayının içinde art arda üç geçerli NAL zinciri varsa aday sahtedir (ses verisinde
+    yakalanmış bir "uzunluk" gerçek kareleri yutuyordur)."""
+    data, end = r.get(p + nl, k - nl), p + k
+    i = data.find(b"\x00")
+    while 0 <= i < len(data) - nl:
+        q, n = p + nl + i, 0
+        while n < 3:
+            k1 = _nal_at(r, q, end, nl, hevc, max_len=k)
+            if not k1:
+                break
+            q, n = q + k1, n + 1
+            if q == end:
+                n = 3
+        if n == 3:
+            return True
+        i = data.find(b"\x00", i + 1)
+    return False
+
+
+def nal_iter(r, start, end, nl, hevc, stop=None, max_len=32 * MB, starts=None, skipped=None):
+    """[start, end) arasındaki uzunluk önekli NAL'ler: (ofset, NAL baytları). Aradaki ses ya da bozuk
+    veri atlanır (nal_extract ile aynı yeniden eşzamanlama); atlanan bayt skipped[0]'a eklenir."""
+    p, n = start, 0
+    while p < end:
+        if stop is not None and n % 1024 == 0 and stop.is_set():
+            return
+        k = _nal_at(r, p, end, nl, hevc, max_len=max_len)
+        nal = r.get(p + nl, k - nl) if k else b""
+        if k and not NAL_FORBIDDEN.search(nal):  # ses verisindeki sahte "NAL"ler 00 00 0x içerir
+            yield p, nal
+            p += k
+            n += 1
+            continue
+        q, found = p + 1, None
+        while q < end and found is None:
+            chunk = r.get(q, min(MB, end - q))
+            i = chunk.find(b"\x00") if nl >= 3 else 0
+            while 0 <= i < len(chunk):
+                c = q + i
+                k1 = _nal_at(r, c, end, nl, hevc, True, max_len, starts)
+                if k1 and (c + k1 == end or k1 >= 64 or _nal_at(r, c + k1, end, nl, hevc, max_len=max_len)) \
+                        and (k1 < 32 * 1024 or not _swallows(r, c, k1, nl, hevc)):
+                    found = c
+                    break
+                i = chunk.find(b"\x00", i + 1) if nl >= 3 else i + 1
+            q += len(chunk)
+        if skipped is not None:
+            skipped[0] += (found if found is not None else end) - p
+        if found is None:
+            return
+        p = found
+
+
+def nal_type(nal, hevc):
+    return (nal[0] >> 1) & 0x3F if hevc else nal[0] & 0x1F
+
+
+def _is_param(t, hevc):
+    return t in (32, 33, 34) if hevc else t in (7, 8)
+
+
+def _is_key(t, hevc):
+    return 16 <= t <= 21 if hevc else t == 5
+
+
+def video_param_candidates(f, src, r, ref_path=None, limit=24):
+    """Kare çözmek için ayar adayları; sırayla videonun kendi dizini, örnek video, aynı taramada bulunan
+    dizinli videolar. Her aday: dict(label, hevc, nl, ps [VPS/SPS/PPS], mx [makul en büyük NAL],
+    starts [kare başı imzaları], track [yalnızca videonun kendi dizini için])."""
+    out, seen = [], set()
+
+    def add(label, rd, size, own=False):
+        try:
+            rr = VReader(rd, size)
+            mv = next(((p, z) for t, p, z in mp4_top(rr) if t == b"moov"), None)
+            if mv is None or mv[0] + mv[1] > size or mv[1] > 64 * MB:
+                return
+            m = rr.get(mv[0], mv[1])
+            t = mp4_video_track(mp4_tracks(m[16 if struct.unpack_from(">I", m)[0] == 1 else 8:]))
+        except (Bad, struct.error, ValueError, IndexError):
+            return
+        if t is None:
+            return
+        ps = param_sets(t)
+        key = b"|".join(ps)
+        if not (ps or own) or key in seen:
+            return
+        seen.add(key)
+        hevc = t["codec"] in ("hvc1", "hev1")
+        starts = set()
+        for o, z in t["samples"][:300]:
+            if o + t["nal"] + 3 <= size:
+                h = rd(o + t["nal"], 3)
+                if len(h) == 3:
+                    starts.add(nal_start_key(h, hevc))
+        mx = max(4 * max((z for _, z in t["samples"]), default=0), MB)
+        out.append(dict(label=label, hevc=hevc, nl=t["nal"], ps=ps, mx=mx, starts=starts,
+                        track=t if own else None))
+
+    add("videonun kendi dizini", r.get, r.size, True)
+    if ref_path:
+        with open(ref_path, "rb") as fp:
+            size = os.fstat(fp.fileno()).st_size
+
+            def rd(o, n):
+                fp.seek(o)
+                return fp.read(n)
+            add("örnek video", rd, size)
+    with _found_lock:
+        others = [g for g in FOUND.values() if g is not f and (g.ext or "") in ("mp4", "mov", "m4v", "3gp")
+                  and g.status in (ST_OK, ST_VERIFIED, ST_PARTIAL) and g.size > 0]
+    others.sort(key=lambda g: g.status != ST_VERIFIED)
+    for g in others[:200]:
+        if len(out) >= limit:
+            break
+        add("aynı diskteki video: %s" % g.name, lambda o, n, g=g: read_range(g, src, o, n), g.size)
+    return out
+
+
+def _decode_jpeg(annexb, hevc, uid, gid):
+    """Tek bir anahtar kareyi ffmpeg ile JPEG'e çevir (kullanıcı yetkisiyle, boru üzerinden).
+    (JPEG baytları ya da b"", hata sayısı)."""
+    try:
+        pr = run_as_user([FFMPEG, "-hide_banner", "-v", "info", "-nostdin", "-threads", "1", "-f",
+                          "hevc" if hevc else "h264", "-i", "pipe:0", "-frames:v", "1", "-q:v", "2",
+                          "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1"], uid, gid, 60, data=annexb)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return b"", 99
+    return (pr.stdout if pr.stdout[:2] == b"\xff\xd8" else b""), len(DECODE_ERR.findall(pr.stderr))
+
+
+FRAME_SALVAGE_MAX = 400
+
+
+def _keys_from_track(r, t):
+    """Dizini (moov) okunabilen videonun anahtar kareleri, örnek tablosundan: [(ofset, [(NAL ofseti,
+    uzunluk)], [])]. Bellek şişmesin diye NAL baytları değil yerleri tutulur."""
+    hevc, nl, keys = t["codec"] in ("hvc1", "hev1"), t["nal"], []
+    sync = t.get("sync")
+    idx = sorted(sync) if sync else range(len(t["samples"]))  # sync 0 tabanlı
+    for i in idx:
+        if not 0 <= i < len(t["samples"]):
+            continue
+        o, z = t["samples"][i]
+        if o + z > r.size or z <= nl:
+            continue
+        b, p, nals = r.get(o, z), 0, []
+        while p + nl < z:
+            ln = int.from_bytes(b[p:p + nl], "big")
+            if ln < 1 or p + nl + ln > z:
+                break
+            if not _is_param(nal_type(b[p + nl:p + nl + 1], hevc), hevc):
+                nals.append((o + p + nl, ln))
+            p += nl + ln
+        if nals:
+            keys.append((o, nals, []))
+    return keys
+
+
+def _keys_by_walk(r, start, end, nl, hevc, stop, mx, starts):
+    """Dizin yoksa: veriyi NAL NAL yürüyerek anahtar kareleri bul. (anahtar kareler, veri içindeki
+    ayar kümeleri, atlanan bayt)."""
+    keys, inband, cur, cur_ps, skipped = [], [], None, [], [0]
+    for pos, nal in nal_iter(r, start, end, nl, hevc, stop, mx, starts, skipped):
+        t = nal_type(nal, hevc)
+        if _is_param(t, hevc):
+            cur_ps = (cur_ps + [nal])[-6:]
+            if not inband or inband[-1] != cur_ps:
+                inband.append(list(cur_ps))
+            cur = None
+            continue
+        if _is_key(t, hevc):
+            if cur is None:
+                cur = (pos, [(pos + nl, len(nal))], list(cur_ps))
+                keys.append(cur)
+            else:
+                cur[1].append((pos + nl, len(nal)))
+        elif not (t in (6, 9) if not hevc else t in (35, 39, 40)):
+            cur = None
+    return keys, inband, skipped[0]
+
+
+def salvage_frames(f, src, dest, uid, gid, stop, ref_path=None, emit=None):
+    """Oynatılamayan videodan anahtar kareleri (IDR / IRAP) JPEG olarak çıkar. Yalnızca anahtar kareler
+    tek başına çözülebilir; aradaki kareler öncekilere dayandığı için kurtarılamaz."""
+    if not FFMPEG:
+        raise ValueError("ffmpeg kurulu değil (sudo apt install ffmpeg).")
+    r = VReader(lambda o, n: read_range(f, src, o, n), f.size)
+    try:
+        top = mp4_top(r)
+    except Bad:
+        top = []
+    md = next(((p, z) for t, p, z in top if t == b"mdat"), None)
+    start, end = (md[0] + (16 if struct.unpack(">I", r.get(md[0], 4))[0] == 1 else 8),
+                  min(f.size, md[0] + md[1])) if md else (0, f.size)
+    cands = video_param_candidates(f, src, r, ref_path=ref_path)
+    own = cands[0] if cands and cands[0]["track"] else None
+    best = None
+    if own:
+        keys = _keys_from_track(r, own["track"])
+        if keys:
+            best = (own["hevc"], own["nl"], keys, [], 0)
+    if best is None:
+        # yürüyüş seçenekleri: her adayın codec / NAL uzunluğu / kare başı imzaları / en büyük NAL'i,
+        # sonra imzasız genel yürüyüş; en çok anahtar kare bulan seçilir
+        walks, seen = [], set()
+        for c in cands:
+            k = (c["hevc"], c["nl"], frozenset(c["starts"]), c["mx"])
+            if k not in seen and len(walks) < 6:
+                seen.add(k)
+                walks.append(k)
+        for hv in (False, True):
+            walks.append((hv, 4, frozenset(), 4 * MB))
+        for hevc, nl, starts, mx in walks:
+            if stop.is_set():
+                break
+            keys, inband, skipped = _keys_by_walk(r, start, end, nl, hevc, stop, mx, starts or None)
+            if len(keys) > (len(best[2]) if best else 0):
+                best = (hevc, nl, keys, inband, skipped)
+            if keys and skipped < (end - start) // 10:  # yürüyüş verinin çoğunu okudu: yeterli
+                break
+    if not best or not best[2]:
+        raise ValueError("Videoda anahtar kare (IDR) bulunamadı: veri tamamen silinmiş / üzerine yazılmış "
+                         "ya da H.264 / HEVC değil.")
+    hevc, nl, keys, inband, skipped = best
+    sets = [(c["label"], c["ps"]) for c in cands if c["hevc"] == hevc and c["ps"]]
+    sets += [("videonun içindeki ayarlar", ps) for ps in inband[:4]]
+    if not sets and not any(k[2] for k in keys):
+        raise ValueError("Kareleri çözmek için gereken ayarlar (SPS/PPS) bulunamadı. Aynı telefon / kamerayla "
+                         "çekilmiş sağlam bir örnek video seçerek tekrar deneyin.")
+    # ayar seçimi: yayılmış birkaç anahtar kareyi hatasız çözen
+    def unit(ps, spans):
+        return b"".join(b"\x00\x00\x00\x01" + x for x in ps + [r.get(o, n) for o, n in spans])
+
+    probe = keys[:: max(1, len(keys) // 3)][:3]
+    scored = []
+    for lab, ps in sets:
+        if stop.is_set():
+            break
+        good = 0
+        for k in probe:
+            jpg, err = _decode_jpeg(unit(ps, k[1]), hevc, uid, gid)
+            good += bool(jpg) and err == 0
+        scored.append((good, lab, ps))
+        if good == len(probe):
+            break
+    scored.sort(key=lambda x: -x[0])
+    lab, ps = (scored[0][1], scored[0][2]) if scored and scored[0][0] else ("videonun içindeki ayarlar", [])
+    if len(keys) > FRAME_SALVAGE_MAX:  # çok uzun video: kareler süreye yayılsın
+        step = len(keys) / FRAME_SALVAGE_MAX
+        keys = [keys[int(i * step)] for i in range(FRAME_SALVAGE_MAX)]
+    outdir = unique_path(os.path.join(dest, os.path.splitext(safe_name(f.name))[0] + " - kareler"))
+    makedirs_owned(outdir, uid, gid)
+    saved = partial = 0
+    for i, (pos, nals, inb) in enumerate(keys):
+        if stop.is_set():
+            break
+        jpg, err = b"", 99
+        for use in ([ps] if ps else []) + ([inb] if inb and inb != ps else []):
+            j, e = _decode_jpeg(unit(use, nals), hevc, uid, gid)
+            if j and e < err:
+                jpg, err = j, e
+            if jpg and not err:
+                break
+        if emit:
+            emit("salvage_progress", id=f.id, done=i + 1, total=len(keys))
+        if not jpg:
+            continue
+        name = "kare %03d%s.jpg" % (i + 1, " (kısmen bozuk)" if err else "")
+        fd = os.open(os.path.join(outdir, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o644)
+        try:
+            if uid is not None:
+                try:
+                    os.fchown(fd, uid, gid)
+                except OSError:
+                    pass
+            os.write(fd, jpg)
+        finally:
+            os.close(fd)
+        saved += 1
+        partial += bool(err)
+    if not saved:
+        try:
+            os.rmdir(outdir)
+        except OSError:
+            pass
+        raise ValueError("%d anahtar kare bulundu ama hiçbiri çözülemedi. Aynı telefon / kamerayla çekilmiş "
+                         "sağlam bir örnek video seçerek tekrar deneyin." % len(keys))
+    return dict(path=outdir, saved=saved, partial=partial, keys=len(keys), codec="HEVC" if hevc else "H.264",
+                params=lab, skipped=skipped)
+
+
+def do_salvage(req, emit, cancel):
+    dest, uid, gid = req["dest"], req.get("uid"), req.get("gid")
+    why = dest_conflict(req["source"], dest)
+    f = FOUND.get(req.get("id"))
+    if why or f is None:
+        return emit("salvage_done", id=req.get("id"), error=why or "Dosya listede yok")
+    try:
+        makedirs_owned(dest, uid, gid)
+        res = salvage_frames(f, SOURCES.get(req["source"]), dest, uid, gid, cancel, req.get("ref"), emit)
+    except (ValueError, OSError) as e:
+        return emit("salvage_done", id=f.id, error=str(e))
+    emit("salvage_done", id=f.id, **res)
+
+
+def repair_with_reference(f, src, ref_path, dest, uid, gid, stop):
+    """Örnek videoyla onarım. Dönüş: dict(path, nals, skipped, note) ya da hata için ValueError."""
+    with open(ref_path, "rb") as fp:
+        rsize = os.fstat(fp.fileno()).st_size
+
+        def rrd(o, n):
+            fp.seek(o)
+            return fp.read(n)
+        rr = VReader(rrd, rsize)
+        try:
+            top = mp4_top(rr)
+        except Bad as e:
+            raise ValueError("Örnek video okunamadı: %s" % e.why)
+        mv = next(((p, s) for t, p, s in top if t == b"moov"), None)
+        if mv is None or mv[1] > 256 * MB:
+            raise ValueError("Örnek videonun dizini (moov) yok; sağlam bir video seçin.")
+        m = rr.get(mv[0], mv[1])
+    tracks = mp4_tracks(m[16 if struct.unpack_from(">I", m)[0] == 1 else 8:])
+    t = mp4_video_track(tracks)
+    if t is None:
+        raise ValueError("Örnek videoda H.264 / HEVC görüntü izi yok.")
+    hevc = t["codec"] in ("hvc1", "hev1")
+    ps = param_sets(t)
+    fps = len(t["samples"]) * t["timescale"] / t["duration"] if t["duration"] and t["timescale"] else 30.0
+    fps = round(fps, 3) if 1 <= fps <= 300 else 30.0
+    r = VReader(lambda o, n: read_range(f, src, o, n), f.size)
+    start, end = 0, f.size
+    try:
+        top = mp4_top(r)
+    except Bad:
+        top = []
+    md = next(((p, s) for ty, p, s in top if ty == b"mdat"), None)
+    if md is not None:
+        start = md[0] + (16 if struct.unpack(">I", r.get(md[0], 4))[0] == 1 else 8)
+        end = min(f.size, md[0] + md[1])
+    base = os.path.splitext(safe_name(f.name))[0] + " (onarıldı)"
+    raw = unique_path(os.path.join(dest, base + (".h265" if hevc else ".h264")))
+    fd = os.open(raw, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+    if uid is not None:
+        try:
+            os.fchown(fd, uid, gid)
+        except OSError:
+            pass
+    with os.fdopen(fd, "wb") as out:
+        for x in ps:
+            out.write(b"\x00\x00\x00\x01" + x)
+        # yanlış eşzamanlamayı elemek için örnek videodan: en büyük kare (×4, en az 1 MB) ve karelerin
+        # ilk NAL'lerinin imzaları (nal_start_key)
+        mx = max(4 * max(z for _, z in t["samples"]), MB)
+        starts = set()
+        with open(ref_path, "rb") as fp:
+            for o, z in t["samples"][:3000]:
+                fp.seek(o + t["nal"])
+                h = fp.read(3)
+                if len(h) == 3:
+                    starts.add(nal_start_key(h, hevc))
+        nals, skipped = nal_extract(r, start, end, t["nal"], hevc, out.write, stop, mx, starts)
+    if nals < 3:
+        os.unlink(raw)
+        raise ValueError("Dosyada %s görüntü verisi bulunamadı (örnek video başka bir codec ile "
+                         "çekilmiş olabilir)." % ("HEVC" if hevc else "H.264"))
+    res = dict(nals=nals, skipped=skipped, fps=fps, codec="HEVC" if hevc else "H.264")
+    if FFMPEG:
+        mp4 = unique_path(os.path.join(dest, base + ".mp4"))
+        # dts2pts (ffmpeg ≥ 6, yalnızca H.264): B-karelerin gösterim zamanını POC'tan hesaplar; yoksa
+        # ham akıştan MP4'te bazı kareler sırasız / eksik çıkar
+        tries = ([["-bsf:v", "dts2pts"]] if not hevc else []) + [[]]
+        ok = False
+        for extra in tries:
+            cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "hevc" if hevc else "h264",
+                   "-framerate", str(fps), "-i", raw, "-c:v", "copy", *extra, "-movflags", "+faststart",
+                   "-y", mp4]
+            try:
+                pr = run_as_user(cmd, uid, gid, 600)
+                ok = pr.returncode == 0 and os.path.getsize(mp4) > 0
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                ok = False
+            if ok:
+                res["exact_pts"] = bool(extra)
+                break
+        if ok:
+            os.unlink(raw)
+            res.update(path=mp4, note="")
+            # örnek video uymuyorsa (başka çözünürlük / ayar) görüntü çözülemez
+            try:
+                pr = run_as_user([FFMPEG, "-hide_banner", "-v", "error", "-nostdin", "-i", mp4, "-f", "null", "-"],
+                                 uid, gid, 600)
+                res["decode_errors"] = pr.stderr.count(b"\n")
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                pass
+            if res.get("decode_errors", 0) > max(20, nals // 20):
+                res["note"] = ("Çözülürken çok hata çıktı (%d): örnek video bu videoyla aynı cihaz / ayarla "
+                               "(çözünürlük, kare hızı, HDR) çekilmemiş olabilir; başka bir örnek deneyin."
+                               % res["decode_errors"])
+            elif hevc:
+                res["note"] = "HEVC: ilk / son birkaç karenin sırası kaybolmuş olabilir."
+            return res
+        try:
+            os.unlink(mp4)
+        except OSError:
+            pass
+    res.update(path=raw, note="ffmpeg ile MP4'e çevrilemedi; ham görüntü akışı kaydedildi (VLC / mpv açar).")
+    return res
+
+
+def do_repair(req, emit, cancel):
+    dest, uid, gid = req["dest"], req.get("uid"), req.get("gid")
+    why = dest_conflict(req["source"], dest)
+    f = FOUND.get(req.get("id"))
+    if why or f is None:
+        return emit("repair_done", id=req.get("id"), error=why or "Dosya listede yok")
+    try:
+        makedirs_owned(dest, uid, gid)
+        res = repair_with_reference(f, SOURCES.get(req["source"]), req["ref"], dest, uid, gid, cancel)
+    except (ValueError, OSError) as e:
+        return emit("repair_done", id=f.id, error=str(e))
+    if res["path"].endswith(".mp4"):
+        with open(res["path"], "rb") as vf:
+            def rd(o, n):
+                vf.seek(o)
+                return vf.read(n)
+            st, chk = verify_reader("mp4", rd, os.path.getsize(res["path"]))
+        res.update(status=st, chk=chk)
+    emit("repair_done", id=f.id, **res)
+
+
+VERIFIERS = {"jpg": chk_jpeg, "jpeg": chk_jpeg, "jpe": chk_jpeg, "png": chk_png, "gif": chk_gif,
+             "zip": chk_zip, "docx": chk_zip, "xlsx": chk_zip, "pptx": chk_zip, "odt": chk_zip,
+             "ods": chk_zip, "odp": chk_zip, "epub": chk_zip, "jar": chk_zip, "apk": chk_zip,
+             "mp4": chk_mp4, "m4v": chk_mp4, "mov": chk_mp4, "m4a": chk_mp4, "3gp": chk_mp4,
+             "3g2": chk_mp4, "mp3": chk_mp3, "pdf": chk_pdf, "gz": chk_gzip, "tgz": chk_gzip,
+             "tar.gz": chk_gzip}
+
+
+def verify_reader(ext, rd, size):
+    """(durum, açıklama): ST_VERIFIED / ST_CORRUPT; tür desteklenmiyorsa (None, açıklama)."""
+    fn = VERIFIERS.get((ext or "").lower())
+    if fn is None:
+        return None, "Bu tür için yapı denetimi yok"
+    if size <= 0:
+        return ST_CORRUPT, "Dosya boş"
+    try:
+        return ST_VERIFIED, fn(VReader(rd, size))
+    except Bad as e:
+        why = e.why
+        if e.at is not None and size:
+            why += " · konum %s / %s" % (fmt_size(e.at), fmt_size(size))
+        return ST_CORRUPT, why
+    except (struct.error, ValueError, IndexError, OverflowError, MemoryError) as e:
+        return ST_CORRUPT, "Yapı okunamıyor (%s)" % type(e).__name__
+
+
+def verify_found(f, src):
+    if f.status == ST_ZEROED:
+        return ST_CORRUPT, "İçerik sıfırlanmış (TRIM)"
+    if f.status == ST_ENCRYPTED:
+        return None, "Şifreli dosya denetlenemez"
+    return verify_reader(f.ext, lambda o, n: read_range(f, src, o, n), f.size)
+
+
+def apply_verdict(f, st, why):
+    """Sonuç bulunan dosyaya işlenir (oturum kaydına da girer)."""
+    if st is not None and f.status not in (ST_COMPRESSED, ST_ENCRYPTED):
+        f.status = st
+    f.chk = why
+
+
+class Verifier:
+    """'verify' komutu: istenen dosyaları sırayla denetler. Toplu istek kuyruğu değiştirir (boş liste
+    durdurur); front=True olan (sağ panelde açılan dosya) kuyruğun başına girer."""
+
+    def __init__(self, emit):
+        self.emit = emit
+        self.cond = threading.Condition()
+        self.queue = collections.deque()
+        self.bulk = set()
+        self.source = None
+        self.total = self.done = 0
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def set(self, req):
+        with self.cond:
+            self.source = req.get("source")
+            ids = [i for i in (req.get("ids") or []) if i in FOUND]
+            if req.get("front"):
+                for i in reversed(ids):
+                    self.queue.appendleft(i)
+            else:
+                self.queue = collections.deque(ids)
+                self.bulk = set(ids)
+                self.total, self.done = len(ids), 0
+                if not ids:
+                    self.emit("verify_done", total=0, stopped=True)
+            self.cond.notify()
+
+    def _run(self):
+        thumb_io_priority()
+        changed = False
+        while True:
+            with self.cond:
+                while not self.queue:
+                    if changed and SESSION.path and SESSION.complete:
+                        threading.Thread(target=SESSION.checkpoint, args=(self.emit,), daemon=True).start()
+                    changed = False
+                    self.cond.wait()
+                fid = self.queue.popleft()
+                src = SOURCES.get(self.source)
+            f = FOUND.get(fid)
+            if f is not None and (f.chk is None or fid not in self.bulk):
+                try:
+                    st, why = verify_found(f, src)
+                except Exception as e:
+                    st, why = None, "denetlenemedi: %s" % e
+                apply_verdict(f, st, why)
+                changed = True
+            ev = dict(id=fid, status=f.status if f else None, chk=f.chk if f else None)
+            with self.cond:
+                if fid in self.bulk:
+                    self.bulk.discard(fid)
+                    self.done += 1
+                    ev.update(done=self.done, total=self.total)
+                    last = self.done == self.total
+                else:
+                    last = False
+            self.emit("verified", **ev)
+            if last:
+                self.emit("verify_done", total=self.total)
+
+
 def jpeg_size(b):
     """JPEG'in (genişlik, yükseklik) değeri, SOF bölümünden; bulunamazsa None."""
     pos = 2
@@ -3477,7 +5717,7 @@ class RangeServer:
         self.httpd.server_close()
 
 
-def run_as_user(cmd, uid, gid, timeout):
+def run_as_user(cmd, uid, gid, timeout, data=None):
     """ffmpeg / ffprobe root olarak çalışmasın: bozuk ya da kötü niyetli bir videoyu kullanıcının
     yetkisiyle açsın (motor pkexec ile root)."""
     kw = {}
@@ -3485,7 +5725,11 @@ def run_as_user(cmd, uid, gid, timeout):
         if uid is None:
             raise RuntimeError("kullanıcı bilinmiyor")
         kw = dict(user=uid, group=gid, extra_groups=[])
-    return subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    if data is None:
+        kw["stdin"] = subprocess.DEVNULL
+    else:
+        kw["input"] = data
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           cwd="/", env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, timeout=timeout, **kw)
 
 
@@ -3689,11 +5933,18 @@ def serve():
                 cancel.clear()
                 if req.get("cmd") == "save":
                     save_scan(req, emit)
+                elif req.get("cmd") == "repair":
+                    do_repair(req, emit, cancel)
+                elif req.get("cmd") == "salvage":
+                    do_salvage(req, emit, cancel)
                 else:
                     do_recover(req, emit, cancel)
             except Exception as e:
                 if req.get("cmd") == "save":
                     emit("saved", path=req.get("path"), error=str(e), count=0)
+                    continue
+                if req.get("cmd") in ("repair", "salvage"):
+                    emit(req["cmd"] + "_done", id=req.get("id"), error=str(e))
                     continue
                 ids = req.get("ids") or [None]
                 emit("rec_done", ok=0, failed=0, dest=req.get("dest"), error=str(e),
@@ -3702,6 +5953,7 @@ def serve():
     lower_priority()
     threading.Thread(target=worker, daemon=True).start()
     thumbs = Thumbs(emit)
+    verifier = Verifier(emit)
     emit("ready", root=os.geteuid() == 0, pid=os.getpid())
     for line in sys.stdin:
         try:
@@ -3746,10 +5998,12 @@ def serve():
                 req["preview"] = True
                 req["flat"] = True
             jobs.put(req)
-        elif cmd == "save":
+        elif cmd in ("save", "repair", "salvage"):
             jobs.put(req)
         elif cmd == "thumbs":
             thumbs.set(req)
+        elif cmd == "verify":
+            verifier.set(req)
         elif cmd == "cancel":
             cancel.set()
         elif cmd == "quit":

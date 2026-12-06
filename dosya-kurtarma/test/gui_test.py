@@ -97,6 +97,19 @@ def step():
         ok, vf and vf[0], vf and len(vf[1]), len(panel.pv_frames.get_children()),
         len([n for n in os.listdir(panel.tmpdir) if n.startswith("kare-")])))
     shot("4-video.png")
+    # doğrulama: sağ panelde açılan dosya kendiliğinden denetlenir; "Görünenleri doğrula" hepsini
+    ok = wait(lambda: panel.files[vid].get("chk"), 20)
+    log.append("açılan video denetlendi: %s · %s · %s" % (bool(ok), panel.files[vid]["status"],
+                                                         panel.files[vid].get("chk")))
+    panel._select_side("all")
+    wait(lambda: False, 0.3)
+    panel.verify_visible()
+    ok = wait(lambda: not panel.verifying, 60)
+    sts = {}
+    for f in panel.files.values():
+        sts[f["status"]] = sts.get(f["status"], 0) + 1
+    log.append("görünenleri doğrula: %s · %s · durumlar %s" % (bool(ok), panel.lbl_status.get_text(), sts))
+    shot("4b-dogrulama.png")
     # tür süzgeci + iki dosya seç
     panel._select_side("cat:Video")
     wait(lambda: False, 0.3)

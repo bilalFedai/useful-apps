@@ -44,15 +44,18 @@ test/hepsini_dene.sh <çalışma klasörü>   # ~1-2 dk; sonuç: her görüntü 
 - `gui_test.py` artık sıralama, galeri (küçük resimler, galeriden işaretleme), tarama kaydetme ve
   kayıttan açmayı da dener.
 
-**Test edilmedi:** `pkexec` ile root yolu (şifre gerekir) ve gerçek blok aygıt; `dest_conflict`'in
+**Test edilmedi:** `pkexec` ile root yolu (şifre gerekir) ve gerçek blok aygıt (ffmpeg'in
+kullanıcıya düşürülmesi dahil); gerçek Windows'ta USN ve VSS içeriği; gerçek telefon videolarıyla
+onarım / kare kurtarma; büyük gerçek ext4 diskte kayıt defteri taramasının süresi; `dest_conflict`'in
 blok aygıt dalı; RAR (rar aracı yok), PSD, FLV, MPEG-PS, OLE dışı Office sürümleri.
 
 ## Mimari
 
 - Arayüz root olmaz. Motor ayrı süreç: disk için `pkexec /usr/bin/python3 -I kurtarma_motoru.py`,
   görüntü dosyası / çöp kutusu için doğrudan. Protokol: stdin'e JSON komut (`scan`, `stop`, `reset`,
-  `preview`, `recover`, `cancel`, `quit`), stdout'tan JSON olay (`ready`, `volume`, `phase`, `file`,
-  `warning`, `done`, `rec_progress`, `rec_done`). Sonuçlar (`FOUND`) yalnızca motorun belleğinde.
+  `preview`, `recover`, `cancel`, `quit`, `verify`, `repair`, `salvage` …), stdout'tan JSON olay
+  (`ready`, `volume`, `phase`, `file`, `warning`, `done`, `rec_progress`, `rec_done`, `verified`,
+  `verify_done`, `repair_done`, `salvage_progress`, `salvage_done` …). Sonuçlar (`FOUND`) yalnızca motorun belleğinde.
 - `-I` yüzünden motor tek dosya; arayüz motoru modül olarak da içe aktarır (`dest_conflict`,
   `fmt_size`, sabitler).
 - Root süreç sinyalle durdurulamaz: arayüz stdin'i kapatır, motor çıkar.
@@ -79,12 +82,59 @@ blok aygıt dalı; RAR (rar aracı yok), PSD, FLV, MPEG-PS, OLE dışı Office s
 - NTFS: $MFT çalıştırma listesiyle okunur, düzeltme dizisi (fixup) uygulanır; uzantı kayıtlarındaki
   $DATA'lar temel kayda eklenir; kayıt içi (resident) küçük dosyalar da kurtarılır. **Linux ntfs3
   sürücüsü silerken $FILE_NAME'i siliyor** (Windows silmiyor): bu kayıtlar `Adı bulunamayanlar`
-  altında, türü içerikten (`identify`) bulunarak `kayit_<no>.<uzantı>` adıyla listelenir. Adlar
-  diskte başka yerde de kalmıyor (görüntüde UTF-16 olarak arandı).
-- ext2/3/4: silinen dosyanın blok listesi silindiği için ad kurtarılmaz; yalnızca blok bit
-  eşlemlerinden boş alan çıkarılır (BLOCK_UNINIT grupları boş sayılır).
+  altında, türü içerikten (`identify`) bulunarak `kayit_<no>.<uzantı>` adıyla listelenir. Ad yine de
+  iki yerden gelebilir (`deleted_files`): önce `$UsnJrnl:$J` (V2/V3 kayıtları, sıra S ya da S−1),
+  sonra klasörlerin INDX bloklarındaki boşluk (`index_entries(slack=True)`: bu klasörün 6 baytlık
+  kayıt no'su "üst klasör" olarak aranır, giriş başlığı 16 bayt önce, 8'e hizalı). Küçük klasörde
+  (INDEX_ROOT, MFT kaydının içinde) ad kalmaz. (Eski not "adlar diskte başka yerde kalmıyor" küçük
+  klasörlü görüntü içindi.)
+- NTFS Geri Dönüşüm Kutusu: `$Recycle.Bin/<SID>/$Rxxxx` içerik, `$Ixxxx` asıl yol (v1 520 bayt
+  sabit, v2 karakter sayılı). Silinmiş `$I` kayıtları da okunur (boşaltılmış kutu); `$R` klasörleri
+  içleriyle. `RB_DIR` altında listelenir, klasör süzgeci `orig_dir`'e göre. Test: `mk_geridonusum.sh`.
+- VSS (gölge kopya): yalnızca algılama (`vss_snapshots`: 0x1E00'deki GUID + katalog blokları);
+  uyarıda `vshadowmount` tarifi. Gerçek VSS içeriği hiç denenmedi (yalnız sentetik başlık).
+  USN yalnızca sentetik günlükle (`mk_usn.py`) denendi.
+- ext2/3/4 (`ExtFS.deleted_files`, 06.12.2026): silinen inode = links 0, dtime ≠ 0 (inode tablosunun
+  yalnızca kullanılmış kısmı okunur: GDT_CSUM/METADATA_CSUM varsa `itable_unused`, INODE_UNINIT
+  atlanır). **Sahte görüntüde ölçüldü:** ext4 silmede inode'daki extent başlığının sayı ve
+  derinliğini, boyutu ve inode içi extent'leri sıfırlar; derinlik ≥ 1 ise inode'daki indeks girişi
+  (`ei_leaf`) ve dışarıdaki yaprak blok **kalır** → 4'ten çok parçalı dosyalar defter olmadan bulunur
+  (boyut `identify` ya da `trim_zeros`, durum "Boyut tahmini"). Kayıt defteri (jbd2, inode 8;
+  csum v2/v3, 64bit, ESCAPE/SAME_UUID/LAST bayrakları; döngüsel, tüm bloklar taranır): inode tablosu
+  bloklarının kopyalarından silinmeden önceki son inode (links > 0, aynı i_generation) → tam boyut ve
+  blok listesi; klasör bloğu kopyalarından adlar (sahibi canlı klasörün blok haritasından ya da `.`
+  girişinden). Silinen klasörler defterdeki inode kopyasıyla okunur (`..` → yol). Klasör bloğu
+  boşluğundaki silinmiş girişler de okunur ama **bu çekirdek (7.0) silinen girişi sıfırlıyor**;
+  ad pratikte yalnızca defterden. ext2'de blok göstergeleri silinmez (`_indirect`). meta_bg ve
+  inline_data desteklenmiyor. Test: `test/mk_ext4_sil.sh` + `test/ext4_dene.py` (`deftersiz`
+  seçeneği defteri sıfırlanmış kopyayla dener); 4K ve 1K blokta hepsi birebir.
 - Hızlı taramada bulunan dosyaların ilk 4 KB'ı uzantısıyla karşılaştırılır (`content_status`):
   tamamen sıfırsa "TRIM", imza uyuşmuyorsa "üzerine yazılmış".
+
+### Doğrulama (yapı denetimi)
+- `VERIFIERS` (saf Python; motor root çalıştığı için C çözücüsü güvenilmeyen veriyle çalışmaz):
+  JPEG entropi verisi (FF xx geçerliliği, 4 KB sıfır), PNG CRC + zlib, GIF blokları, ZIP merkez
+  dizini + inflate + CRC (ZIP64), gzip, MP3 çerçeve zinciri, PDF xref, MP4 örnek tabloları + NAL
+  yürüyüşü (H.264/HEVC içeriğinde `00 00 0[0-2]` olamaz: `NAL_FORBIDDEN`). `Verifier` iş parçacığı:
+  ön (açılan dosya) ve toplu kuyruk. Test: `test/dogrula_dene.py` (sağlam / kesik / rastgele /
+  sıfır; rastgele veri kare içindeyse yakalanmaz, `EXPECTED_MISS`).
+
+### Video onarımı ve kare kurtarma
+- İki parçalı MP4 (`rebuild_bifragment`): derin taramada hizasız `moov....mvhd` araması
+  (`ORPHAN_MOOV`, devamda saklanmıyor); chunk ofsetleri başlıktaki mdat'a sığan moov eşlenir; bölme
+  noktası her iki parçada küme hizalı, NAL yürüyüşüyle daraltılır, adaylar ffmpeg'le (kullanıcı
+  olarak, borudan) anahtar kareden çözülüp gizleme (concealment) mesajı + AAC + kare sıçramasıyla
+  puanlanır. Test: `mk_parcali_video.py` (30/30 birebir).
+- Örnekle onarım (`repair_with_reference`, untrunc benzeri): örneğin avcC/hvcC'si, kare başı imzaları
+  (`nal_start_key`) ve en büyük örnek ×4 ile yeniden eşzamanlama; H.264 `dts2pts` ile remux
+  (ffmpeg ≥ 6). HEVC'de ~3 kare kayıp. Test: `onar_dene.py`, `gui_onar_test.py`.
+- Kare kurtarma (`salvage_frames`): dizin okunabiliyorsa anahtar kareler örnek tablosundan (`stss`,
+  0 tabanlı), yoksa NAL yürüyüşü (`nal_iter`). Ayarlar (`video_param_candidates`): kendi moov'u,
+  örnek, FOUND'daki dizinli videolar; birkaç anahtar kareyi hatasız çözen seçilir. NAL'lerin
+  baytları değil yerleri tutulur (uzun videoda bellek). **Tuzak:** ses verisinde yakalanan sahte
+  uzun "NAL"ler gerçek kareleri yutuyordu (`00 00 xx yy` uzunluk önekleri yasak desen değil);
+  `_nal_cap` (SPS/PPS ≤ 4 KB, SEI ≤ 256 KB) ve adayların imza / en büyük örnek sınırlarıyla
+  çözüldü. Test: `test/kare_dene.py` (H.264 ve HEVC, 6 durum).
 
 ### Derin tarama
 - Yalnızca boş alan taranır (FAT/exFAT/NTFS/ext bit eşlemleri); dosya sistemi bilinmiyorsa tüm alan.

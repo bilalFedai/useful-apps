@@ -104,10 +104,13 @@ STATUS_TEXT = {
     motor.ST_ZEROED: "İçerik silinmiş (TRIM)",
     motor.ST_COMPRESSED: "Sıkıştırılmış (NTFS)",
     motor.ST_ENCRYPTED: "Şifreli (EFS)",
+    motor.ST_VERIFIED: "Doğrulandı: sağlam",
+    motor.ST_CORRUPT: "Bozuk (doğrulandı)",
 }
 STATUS_COLOR = {
     motor.ST_OK: "#2e9e4f", motor.ST_PARTIAL: "#c77c02", motor.ST_OVERWRITTEN: "#d33c3c",
     motor.ST_ZEROED: "#d33c3c", motor.ST_COMPRESSED: "#c77c02", motor.ST_ENCRYPTED: "#c77c02",
+    motor.ST_VERIFIED: "#1f7a3a", motor.ST_CORRUPT: "#d33c3c",
 }
 CAT_ICON = {
     "Video": "video-x-generic", "Fotoğraf": "image-x-generic", "Ses": "audio-x-generic",
@@ -115,6 +118,7 @@ CAT_ICON = {
 }
 CAT_ORDER = ["Video", "Fotoğraf", "Ses", "Belge", "Arşiv", "Diğer"]
 SCAN_EXT = ".dktarama"
+REPAIR_EXTS = ("mp4", "mov", "m4v", "3gp")
 AUTO_OPEN_MAX = 50000  # bundan büyük bitmiş tarama açılışta kendiliğinden yüklenmez
 THUMB_W, THUMB_H = 168, 126
 CONFIG_PATH = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
@@ -1131,6 +1135,7 @@ class KurtarmaPaneli(Gtk.Box):
         self.selected = {}        # id → boyut
         self.preview_paths = {}   # id → geçici dosya
         self.preview_pending = set()  # motora sorulmuş, yanıtı beklenen önizlemeler
+        self.verify_asked = set()     # sağ panelde açılıp denetimi istenenler
         self.pending_open = set()
         self.source = None
         self.scanning = False
@@ -1529,10 +1534,17 @@ class KurtarmaPaneli(Gtk.Box):
         foot = Gtk.Box(spacing=8, border_width=8)
         self.lbl_sel = Gtk.Label(xalign=0)
         foot.pack_start(self.lbl_sel, True, True, 0)
+        self.btn_verify = Gtk.Button(label="Görünenleri doğrula")
+        self.btn_verify.set_tooltip_text(
+            "Listede görünen dosyaların yapısını baştan sona denetler (JPEG, PNG, GIF, MP4/MOV, MP3, PDF, "
+            "ZIP ve Office belgeleri): sağlam mı, nereden sonra bozuk? Diske yazmaz.")
+        self.btn_verify.connect("clicked", lambda *_: self.verify_visible())
+        self.verifying = False
         self.btn_recover = Gtk.Button(label="Seçilenleri kurtar…")
         self.btn_recover.get_style_context().add_class("suggested-action")
         self.btn_recover.connect("clicked", lambda *_: self.recover_selected())
         foot.pack_end(self.btn_recover, False, False, 0)
+        foot.pack_end(self.btn_verify, False, False, 0)
         page.pack_start(foot, False, False, 0)
         return page
 
@@ -1574,6 +1586,20 @@ class KurtarmaPaneli(Gtk.Box):
         self.btn_open.connect("clicked", lambda *_: self.open_current())
         self.btn_open.set_sensitive(False)
         box.pack_start(self.btn_open, False, False, 0)
+        self.btn_repair = Gtk.Button(label="Videoyu onar…")
+        self.btn_repair.set_tooltip_text(
+            "Dizini (moov) olmayan ya da bozuk videoyu, aynı telefon / kamerayla çekilmiş sağlam bir "
+            "örnek videonun ayarlarıyla yeniden kurar. Görüntü kurtarılır, ses kurtarılmaz.")
+        self.btn_repair.connect("clicked", lambda *_: self.repair_current())
+        self.btn_repair.set_no_show_all(True)
+        box.pack_start(self.btn_repair, False, False, 0)
+        self.btn_salvage = Gtk.Button(label="Karelerini kurtar…")
+        self.btn_salvage.set_tooltip_text(
+            "Oynatılamayan videodan anahtar kareleri (yaklaşık 1–2 saniyede bir) JPEG resim olarak çıkarır. "
+            "Video kurtarılamasa bile içindeki görüntüler kurtarılabilir.")
+        self.btn_salvage.connect("clicked", lambda *_: self.salvage_current())
+        self.btn_salvage.set_no_show_all(True)
+        box.pack_start(self.btn_salvage, False, False, 0)
         self.pv_note = Gtk.Label(xalign=0, wrap=True,
                                  label="Önizleme bellekteki geçici bir klasöre yazılır, diske yazılmaz; "
                                        "pencere kapanınca silinir.")
@@ -2132,6 +2158,10 @@ class KurtarmaPaneli(Gtk.Box):
         self.selected.clear()
         self.preview_paths.clear()
         self.preview_pending.clear()
+        self.verify_asked.clear()
+        if getattr(self, "verifying", False):
+            self.verifying = False
+            self.btn_verify.set_label("Görünenleri doğrula")
         self.pending_open.clear()
         self.side_iters = {}
         self.side_counts = {}
@@ -2352,6 +2382,19 @@ class KurtarmaPaneli(Gtk.Box):
             self._saved(e)
         elif ev == "thumb":
             self._thumb_ready(e)
+        elif ev == "verified":
+            self._verified(e)
+        elif ev == "verify_done":
+            self._verify_done(e)
+        elif ev == "repair_done":
+            self._repair_done(e)
+        elif ev == "salvage_progress":
+            w = getattr(self, "salvage_dlg", None)
+            if w and e.get("total"):
+                w.bar.set_fraction(e["done"] / e["total"])
+                w.bar.set_text("%d / %d anahtar kare" % (e["done"], e["total"]))
+        elif ev == "salvage_done":
+            self._salvage_done(e)
         elif ev == "rec_progress":
             if self.progress_dlg:
                 self.progress_dlg.bar.set_fraction(e["fraction"])
@@ -2433,7 +2476,7 @@ class KurtarmaPaneli(Gtk.Box):
                 if r[C_EXT] != key[4:]:
                     return False
         st = r[C_STATUS]
-        if mode == 1 and st != motor.ST_OK:
+        if mode == 1 and st not in (motor.ST_OK, motor.ST_VERIFIED):
             return False
         if mode == 2 and st == motor.ST_ZEROED:
             return False
@@ -2596,14 +2639,15 @@ class KurtarmaPaneli(Gtk.Box):
                  *(["Ölçü: %d × %d piksel" % (e["w"], e["h"])] if e.get("w") and e.get("h") else []),
                  "Konum: %s" % ("Derin tarama (asıl adı ve klasörü bilinmiyor)" if e["origin"] == "carve"
                                 else (e["root"] + (e["dir"] or "/")))]
-        info = GLib.markup_escape_text("\n".join(lines))
-        info += '\nDurum: <span foreground="%s">%s</span>' % (STATUS_COLOR.get(st, "#888"),
-                                                               GLib.markup_escape_text(STATUS_TEXT.get(st, st)))
-        if e.get("note"):
-            info += "\n" + GLib.markup_escape_text(e["note"])
-        self.pv_info.set_markup(info)
+        self._pane_lines = lines
+        self._set_pane_info(e)
+        if (e["ext"] or "").lower() in motor.VERIFIERS and not e.get("chk") and self.engine \
+                and self.engine.alive() and fid not in self.verify_asked:
+            self.verify_asked.add(fid)
+            self.engine.send(cmd="verify", ids=[fid], front=True, source=self.source)
         recoverable = st != motor.ST_ZEROED
         self.btn_open.set_sensitive(recoverable and e["size"] <= 1024 * motor.MB)
+        self._update_repair_btn(e)
         icon = CAT_ICON.get(e["cat"], "text-x-generic")
         self.pv_image.set_from_icon_name(icon, Gtk.IconSize.DIALOG)
         self.pv_spinner.stop()
@@ -2624,6 +2668,234 @@ class KurtarmaPaneli(Gtk.Box):
             self._show_thumb(fid)
         elif recoverable and e["ext"] in IMAGE_EXTS and e["size"] <= 40 * motor.MB:
             GLib.timeout_add(250, self._auto_preview, fid)
+
+    def _set_pane_info(self, e):
+        st = e["status"]
+        info = GLib.markup_escape_text("\n".join(self._pane_lines))
+        info += '\nDurum: <span foreground="%s">%s</span>' % (STATUS_COLOR.get(st, "#888"),
+                                                               GLib.markup_escape_text(STATUS_TEXT.get(st, st)))
+        if e.get("chk"):
+            info += "\nDoğrulama: " + GLib.markup_escape_text(e["chk"])
+        elif (e["ext"] or "").lower() in motor.VERIFIERS:
+            info += '\n<span foreground="#888">Doğrulama: denetleniyor…</span>'
+        if e.get("note"):
+            info += "\n" + GLib.markup_escape_text(e["note"])
+        self.pv_info.set_markup(info)
+
+    def _update_repair_btn(self, e):
+        can = ((e["ext"] or "").lower() in REPAIR_EXTS and e["status"] in (motor.ST_CORRUPT, motor.ST_PARTIAL)
+               and e["status"] != motor.ST_ZEROED)
+        self.btn_repair.set_visible(can)
+        self.btn_salvage.set_visible(can)
+
+    def _choose_ref(self):
+        """Örnek video seçtir; seçilen yol ya da None."""
+        dlg = Gtk.FileChooserDialog(title="Örnek video: aynı telefon / kamerayla çekilmiş sağlam bir video",
+                                    transient_for=self.get_toplevel(), action=Gtk.FileChooserAction.OPEN)
+        dlg.add_buttons("Vazgeç", Gtk.ResponseType.CANCEL, "Seç", Gtk.ResponseType.OK)
+        flt = Gtk.FileFilter()
+        flt.set_name("Videolar (MP4, MOV)")
+        for pat in ("*.mp4", "*.MP4", "*.mov", "*.MOV", "*.m4v", "*.3gp"):
+            flt.add_pattern(pat)
+        dlg.add_filter(flt)
+        resp = dlg.run()
+        ref = dlg.get_filename()
+        dlg.destroy()
+        return ref if resp == Gtk.ResponseType.OK and ref else None
+
+    def repair_current(self):
+        fid = self.current_id
+        e = self.files.get(fid)
+        if e is None or not self.engine or not self.engine.alive():
+            return
+        top = self.get_toplevel()
+        ref = self._choose_ref()
+        if not ref:
+            return
+        d = DestDialog(top, e["size"], 1, self.source)
+        d.ok.set_label("Onar")
+        resp = d.run()
+        target = d.target()
+        d.destroy()
+        if resp != Gtk.ResponseType.OK or not target:
+            return
+        try:
+            os.makedirs(target, exist_ok=True)
+        except OSError as err:
+            self._error("Klasör oluşturulamadı: %s" % err.strerror)
+            return
+        w = Gtk.Dialog(title="Video onarılıyor", transient_for=top, modal=True)
+        box = w.get_content_area()
+        box.set_border_width(14)
+        box.set_spacing(10)
+        box.add(Gtk.Label(label="%s onarılıyor…\nÖrnek: %s" % (e["name"], os.path.basename(ref)), xalign=0))
+        w.bar = Gtk.ProgressBar()
+        box.add(w.bar)
+        w.add_button("İptal", Gtk.ResponseType.CANCEL)
+        w.connect("response", lambda *_: self.engine and self.engine.send(cmd="cancel"))
+        w.connect("delete-event", lambda *_: True)
+        w.show_all()
+        w.timer = GLib.timeout_add(150, lambda: (w.bar.pulse(), True)[1])
+        self.repair_dlg = w
+        self.engine.send(cmd="repair", id=fid, ref=ref, dest=target, uid=os.getuid(), gid=os.getgid(),
+                         source=self.source)
+
+    def _repair_done(self, e):
+        w = getattr(self, "repair_dlg", None)
+        if w:
+            GLib.source_remove(w.timer)
+            w.destroy()
+            self.repair_dlg = None
+        if e.get("error"):
+            self._error("Video onarılamadı: %s" % e["error"])
+            return
+        path = e.get("path") or ""
+        msg = "<b>Video onarıldı.</b>\n%s · %d NAL birimi%s" % (
+            e.get("codec", ""), e.get("nals", 0),
+            " · %s ses / bozuk veri atlandı" % fmt_size(e["skipped"]) if e.get("skipped") else "")
+        if e.get("chk"):
+            msg += "\nDoğrulama: " + GLib.markup_escape_text(e["chk"])
+        if e.get("note"):
+            msg += "\n<b>Not:</b> " + GLib.markup_escape_text(e["note"])
+        msg += "\nSes kurtarılmadı (yalnızca görüntü).\n\n" + GLib.markup_escape_text(path)
+        d = Gtk.MessageDialog(transient_for=self.get_toplevel(), modal=True, message_type=Gtk.MessageType.INFO,
+                              buttons=Gtk.ButtonsType.NONE)
+        d.set_markup(msg)
+        d.add_button("Tamam", Gtk.ResponseType.CLOSE)
+        d.add_button("Videoyu aç", Gtk.ResponseType.ACCEPT)
+        if d.run() == Gtk.ResponseType.ACCEPT and path:
+            self._launch(path)
+        d.destroy()
+
+    def salvage_current(self, ref=None, target=None):
+        fid = self.current_id
+        e = self.files.get(fid)
+        if e is None or not self.engine or not self.engine.alive():
+            return
+        top = self.get_toplevel()
+        if target is None:
+            d = DestDialog(top, e["size"], 1, self.source)
+            d.ok.set_label("Kareleri kurtar")
+            resp = d.run()
+            target = d.target()
+            d.destroy()
+            if resp != Gtk.ResponseType.OK or not target:
+                return
+        try:
+            os.makedirs(target, exist_ok=True)
+        except OSError as err:
+            self._error("Klasör oluşturulamadı: %s" % err.strerror)
+            return
+        w = Gtk.Dialog(title="Kareler kurtarılıyor", transient_for=top, modal=True)
+        box = w.get_content_area()
+        box.set_border_width(14)
+        box.set_spacing(10)
+        box.add(Gtk.Label(label="%s içindeki anahtar kareler aranıyor…%s" % (
+            e["name"], "\nÖrnek: %s" % os.path.basename(ref) if ref else ""), xalign=0))
+        w.bar = Gtk.ProgressBar(show_text=True)
+        w.bar.set_text("Video taranıyor…")
+        box.add(w.bar)
+        w.add_button("Durdur", Gtk.ResponseType.CANCEL)
+        w.connect("response", lambda *_: self.engine and self.engine.send(cmd="cancel"))
+        w.connect("delete-event", lambda *_: True)
+        w.show_all()
+        self.salvage_dlg, self._salvage_req = w, (fid, target)
+        self.engine.send(cmd="salvage", id=fid, ref=ref, dest=target, uid=os.getuid(), gid=os.getgid(),
+                         source=self.source)
+
+    def _salvage_done(self, e):
+        w = getattr(self, "salvage_dlg", None)
+        if w:
+            w.destroy()
+            self.salvage_dlg = None
+        top = self.get_toplevel()
+        if e.get("error"):
+            if "örnek video" not in e["error"]:
+                self._error("Kareler kurtarılamadı: %s" % e["error"])
+                return
+            d = Gtk.MessageDialog(transient_for=top, modal=True, message_type=Gtk.MessageType.WARNING,
+                                  buttons=Gtk.ButtonsType.NONE, text="Kareler kurtarılamadı")
+            d.format_secondary_text(e["error"])
+            d.add_button("Vazgeç", Gtk.ResponseType.CANCEL)
+            d.add_button("Örnek video seç…", Gtk.ResponseType.ACCEPT)
+            resp = d.run()
+            d.destroy()
+            fid, target = getattr(self, "_salvage_req", (None, None))
+            if resp == Gtk.ResponseType.ACCEPT and fid == self.current_id:
+                ref = self._choose_ref()
+                if ref:
+                    self.salvage_current(ref, target)
+            return
+        path = e.get("path") or ""
+        msg = "<b>%d kare kurtarıldı.</b>\n%s · %d anahtar kare bulundu%s\nAyarlar: %s" % (
+            e.get("saved", 0), e.get("codec", ""), e.get("keys", 0),
+            " · %d tanesi kısmen bozuk" % e["partial"] if e.get("partial") else "",
+            GLib.markup_escape_text(e.get("params", "")))
+        msg += ("\nYalnızca anahtar kareler kurtarılabilir; aradaki kareler öncekilere dayandığı için tek "
+                "başına çözülemez.\n\n" + GLib.markup_escape_text(path))
+        d = Gtk.MessageDialog(transient_for=top, modal=True, message_type=Gtk.MessageType.INFO,
+                              buttons=Gtk.ButtonsType.NONE)
+        d.set_markup(msg)
+        d.add_button("Tamam", Gtk.ResponseType.CLOSE)
+        d.add_button("Klasörü aç", Gtk.ResponseType.ACCEPT)
+        if d.run() == Gtk.ResponseType.ACCEPT and path:
+            self._launch(path)
+        d.destroy()
+
+    def verify_visible(self):
+        if self.verifying:
+            self.engine.send(cmd="verify", ids=[], source=self.source)
+            return
+        if not self.engine or not self.engine.alive():
+            return
+        ids = [r[C_ID] for r in self.store]
+        if self.view_mode == "galeri":
+            ids = [i for i in self.gal_items]
+        todo = [i for i in ids if (self.files[i]["ext"] or "").lower() in motor.VERIFIERS
+                and not self.files[i].get("chk")]
+        if not todo:
+            self.lbl_status.set_text("Görünenler arasında denetlenecek dosya yok (desteklenen türler: "
+                                     "JPEG, PNG, GIF, MP4/MOV, MP3, PDF, ZIP ve Office belgeleri; "
+                                     "denetlenmiş olanlar atlanır).")
+            return
+        self.verifying = True
+        self._verify_n = [0, 0, len(todo)]  # sağlam, bozuk, toplam
+        self.btn_verify.set_label("Doğrulamayı durdur")
+        self.engine.send(cmd="verify", ids=todo, source=self.source)
+
+    def _verified(self, e):
+        fid = e.get("id")
+        f = self.files.get(fid)
+        if f is None or not e.get("status"):
+            return
+        f["status"], f["chk"] = e["status"], e.get("chk")
+        r = self.rows.get(fid)
+        if r is not None:
+            r[C_STATUS], r[C_STATUS_T] = e["status"], STATUS_TEXT.get(e["status"], e["status"])
+            it = self.iter_by_id.get(fid)
+            if it is not None:
+                self.store.set(it, [C_STATUS, C_STATUS_T], [r[C_STATUS], r[C_STATUS_T]])
+        if fid == self.current_id and getattr(self, "_pane_lines", None):
+            self._set_pane_info(f)
+            self._update_repair_btn(f)
+        if "done" in e and self.verifying:
+            n = self._verify_n
+            n[0] += e["status"] == motor.ST_VERIFIED
+            n[1] += e["status"] == motor.ST_CORRUPT
+            self.lbl_status.set_text("Doğrulanıyor: %d / %d · sağlam %d · bozuk %d" % (
+                e["done"], e["total"], n[0], n[1]))
+        if self.view_mode == "galeri":
+            self.gal.area.queue_draw()
+
+    def _verify_done(self, e):
+        if not self.verifying:
+            return
+        self.verifying = False
+        self.btn_verify.set_label("Görünenleri doğrula")
+        n = self._verify_n
+        self.lbl_status.set_text("Doğrulama %s: sağlam %d · bozuk %d%s" % (
+            "durduruldu" if e.get("stopped") else "bitti", n[0], n[1],
+            " · bozukları görmek için 'Durum' sütununa göre sıralayın" if n[1] else ""))
 
     def _auto_preview(self, fid):
         if fid == self.current_id and fid not in self.preview_paths:
@@ -2806,6 +3078,13 @@ class KurtarmaPaneli(Gtk.Box):
             msg += " (iptal edildi)"
         if e.get("failed"):
             msg += "\n%d dosya kurtarılamadı:\n%s" % (e["failed"], GLib.markup_escape_text("\n".join(e.get("errors", []))))
+        if e.get("verified"):
+            msg += "\n%d dosyanın yapısı denetlendi: sağlam." % e["verified"]
+        if e.get("corrupt_n"):
+            names = e.get("corrupt") or []
+            msg += "\n<b>%d dosya bozuk çıktı</b> (yine de kaydedildi; bir kısmı açılabilir):\n%s%s" % (
+                e["corrupt_n"], GLib.markup_escape_text("\n".join(names[:15])),
+                "\n…" if e["corrupt_n"] > 15 else "")
         msg += "\n\n%s" % GLib.markup_escape_text(dest or "")
         d = Gtk.MessageDialog(transient_for=self.get_toplevel(), modal=True, message_type=Gtk.MessageType.INFO,
                               buttons=Gtk.ButtonsType.NONE)
