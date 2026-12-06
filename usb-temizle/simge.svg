@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4a90d9"/>
+      <stop offset="1" stop-color="#2f6db5"/>
+    </linearGradient>
+  </defs>
+  <!-- USB bellek (yan yatık) -->
+  <rect x="10" y="44" width="76" height="44" rx="8" fill="url(#g)"/>
+  <rect x="86" y="52" width="30" height="28" rx="3" fill="#c9d1d9" stroke="#8b949e" stroke-width="3"/>
+  <rect x="96" y="60" width="6" height="5" fill="#6e7681"/>
+  <rect x="96" y="68" width="6" height="5" fill="#6e7681"/>
+  <!-- silgi / temizlik: kırmızı çarpı daire -->
+  <circle cx="44" cy="66" r="24" fill="#ffffff"/>
+  <circle cx="44" cy="66" r="24" fill="none" stroke="#d33c3c" stroke-width="6"/>
+  <path d="M34 56l20 20M54 56L34 76" stroke="#d33c3c" stroke-width="7" stroke-linecap="round"/>
+</svg>

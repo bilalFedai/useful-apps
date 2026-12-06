@@ -3,11 +3,12 @@
 Kullanıcı Türkçe konuşuyor; yanıtlar ve arayüz metinleri Türkçe.
 
 Bu depo birkaç küçük uygulamayı tek yerde topluyor; her uygulamanın kendi klasörü ve kendi
-`CLAUDE.md`'si var (`sysmon-tray/`, `opera-vpn/`, `netmon-tray/`, `dosya-kurtarma/`, `araclar/`).
+`CLAUDE.md`'si var (`sysmon-tray/`, `opera-vpn/`, `netmon-tray/`, `dosya-kurtarma/`, `usb-temizle/`, `araclar/`).
 O klasörde çalışırken onun notlarını da oku.
 
 - Tepsi uygulamaları (sysmon, netmon, opera-vpn) üst panelde kalır. `araclar/araclar.py` hepsini
-  sekmelerde toplayan pencere; Dosya Kurtarma onun bir sekmesi, tek başına da açılır.
+  sekmelerde toplayan pencere; Dosya Kurtarma ve USB Temizle onun sekmeleri, tek başlarına da açılır.
+- USB Temizle kullanıcının USB'lerini siler: testte gerçek aygıta asla yazma (`usb-temizle/CLAUDE.md`).
 - Kullanıcı dosya kurtarma için: "dosyalarımı inceleme ve kaydetme". Geliştirirken kullanıcının
   disklerini / dosyalarını tarama; sahte verilerle test et (`dosya-kurtarma/CLAUDE.md`).
 

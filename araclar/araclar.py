@@ -414,7 +414,25 @@ class KurtarmaTab(Tab):
         self.panel.shutdown()
 
 
-TABS = [SistemTab, AgTab, VpnTab, KurtarmaTab]
+class UsbTab(Tab):
+    title = "USB Temizle"
+    icon = "drive-removable-media"
+
+    def __init__(self):
+        super().__init__()
+        self.set_border_width(0)
+        mod = load_module("usb_temizle", os.path.join(ROOT, "usb-temizle", "usb_temizle.py"))
+        self.panel = mod.TemizlePaneli()
+        self.pack_start(self.panel, True, True, 0)
+
+    def refresh(self):
+        self.panel.refresh()
+
+    def shutdown(self):
+        self.panel.shutdown()
+
+
+TABS = [SistemTab, AgTab, VpnTab, KurtarmaTab, UsbTab]
 
 
 def set_app_icon(win, app_id, svg):
@@ -470,7 +488,7 @@ class AraclarPenceresi(Gtk.ApplicationWindow):
 
     def _on_close(self, *_):
         for t in self.tabs:
-            if isinstance(t, KurtarmaTab) and not t.panel.confirm_close():
+            if isinstance(t, (KurtarmaTab, UsbTab)) and not t.panel.confirm_close():
                 self.stack.set_visible_child(t)
                 return True
         for t in self.tabs:

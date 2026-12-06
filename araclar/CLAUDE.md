@@ -7,7 +7,8 @@ isteği (05.12.2026): tepsi uygulamaları tepside kalsın, ama hepsi tek bir ara
 sekmelerin içini kullanıcı ileride geliştirecek.
 
 - Sekmeler: Sistem Monitörü, Ağ Monitörü, Opera VPN (`TrayTab`: tepsi sürecini başlat / durdur /
-  yeniden başlat, "oturum açılışında başlat") ve Dosya Kurtarma (`KurtarmaTab`: panelin tamamı).
+  yeniden başlat, "oturum açılışında başlat"), Dosya Kurtarma (`KurtarmaTab`: panelin tamamı) ve
+  USB Temizle (`UsbTab`; silme sürerken pencere kapatılırsa `confirm_close` sorar).
 - Yeni sekme: `Tab` alt sınıfı yaz, `TABS`'a ekle. `refresh()` görünür sekmede 3 sn'de bir çağrılır.
 - Tepsi süreci tespiti `find_pids`: `/proc/*/cmdline`'ın 1.–2. argümanı betik yolu (göreli yol
   sürecin `cwd`'sine göre çözülür; `python3 -I betik` için 2. argüman).
@@ -15,7 +16,7 @@ sekmelerin içini kullanıcı ileride geliştirecek.
   opera-vpn için `kur.sh` de aynı dosyayı yazar.
 - VPN sekmesi `opera-vpn.sh start` / `opera-vpn-durdur.sh`'ı çalıştırır; durum 18080 (VPN) ve 9050
   (Tor) portlarının dinlenmesinden.
-- `kisayollari-kur.sh`: Araçlar ve Dosya Kurtarma'yı uygulama menüsüne ekler ve simgelerini
+- `kisayollari-kur.sh`: Araçlar, Dosya Kurtarma ve USB Temizle'yi uygulama menüsüne ekler ve simgelerini
   (`araclar/simge.svg`, `dosya-kurtarma/simge.svg`) `~/.local/share/icons/hicolor/scalable/apps/`
   altına kurar. Masaüstü dosyası **uygulama kimliğiyle aynı adlı** olmalı
   (`io.github.bilalfedai.Araclar.desktop`, `…DosyaKurtarma.desktop`, `StartupWMClass` aynı),
