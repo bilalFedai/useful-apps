@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#8a5a2b"/>
+      <stop offset="1" stop-color="#6b4320"/>
+    </linearGradient>
+  </defs>
+  <!-- çanta -->
+  <path d="M46 34v-8a6 6 0 0 1 6-6h24a6 6 0 0 1 6 6v8" fill="none" stroke="#5a3a1c" stroke-width="7"/>
+  <rect x="10" y="34" width="108" height="72" rx="10" fill="url(#g)"/>
+  <rect x="10" y="60" width="108" height="6" fill="#5a3a1c"/>
+  <rect x="56" y="54" width="16" height="16" rx="3" fill="#e0b060"/>
+  <!-- onay: uyum -->
+  <circle cx="96" cy="96" r="26" fill="#1f7a3a" stroke="#ffffff" stroke-width="5"/>
+  <path d="M84 96l9 9 16-18" fill="none" stroke="#ffffff" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -432,7 +432,22 @@ class UsbTab(Tab):
         self.panel.shutdown()
 
 
-TABS = [SistemTab, AgTab, VpnTab, KurtarmaTab, UsbTab]
+class IsTakipTab(Tab):
+    title = "İş Takip"
+    icon = "x-office-address-book"
+
+    def __init__(self):
+        super().__init__()
+        self.set_border_width(0)
+        mod = load_module("is_takip", os.path.join(ROOT, "is-takip", "is_takip.py"))
+        self.panel = mod.TakipPaneli()
+        self.pack_start(self.panel, True, True, 0)
+
+    def shutdown(self):
+        self.panel.shutdown()
+
+
+TABS = [SistemTab, AgTab, VpnTab, KurtarmaTab, UsbTab, IsTakipTab]
 
 
 def set_app_icon(win, app_id, svg):

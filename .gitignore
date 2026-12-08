@@ -3,3 +3,6 @@ __pycache__/
 
 # netmon-tray kayıtları (her bilgisayarda ayrı, git dışında)
 netmon-tray/kayit/
+
+# kişisel belgeler (CV, fotoğraf): depoya girmesin
+cv/
