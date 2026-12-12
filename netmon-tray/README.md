@@ -80,3 +80,33 @@ görülebilir.
 Wi-Fi kopma nedenleri sistem günlüğünden (`journalctl`) okunur; kullanıcının `adm` grubunda olması
 gerekir (Ubuntu'da kurulumda oluşturulan kullanıcı zaten bu gruptadır). Değilse kesintiler yine
 kaydedilir, yalnızca Wi-Fi olayları eklenmez.
+
+## Windows sürümü (`netmon_win.py`)
+
+Linux sürümü Windows'ta çalışmaz; `netmon_win.py` aynı ölçümleri Windows'un kendi arayüzleriyle
+yapar. Ek paket ve yönetici yetkisi gerekmez (yalnızca Python 3).
+
+```powershell
+pythonw netmon_win.py              # bildirim alanında (saatin yanı) simge
+python netmon_win.py --konsol 60   # simgesiz, 60 sn ölçümleri yazar
+```
+
+- **Simge:** gecikme çubuk grafiği; üzerine gelince ping ve bugünkü kesinti sayısı. Windows 11
+  yeni simgeleri `^` taşma alanına koyar: Ayarlar → Kişiselleştirme → Görev çubuğu → Diğer sistem
+  tepsisi simgeleri → "Ağ Monitörü"nü açın.
+- **Menü (sol ya da sağ tık):** durum yorumu, internet / modem / DNS gecikmesi, bağlantı (kart,
+  hız, IP, uygulama açıkken kablo kopması, hatalı / düşen paket), kesinti geçmişi; grafik süresi,
+  ölçüm aralığı, kayıt dosyası, bildirimler, oturum açılışında başlatma
+  (`HKCU\…\CurrentVersion\Run` → `netmon-tray`).
+- **Ethernet kopmaları:** kartın bağlantısı yarım saniyede bir yoklanır. Bağlantı düşünce kesinti
+  `ethernet bağlantısı koptu` türüyle başlar; adımlarda düşüş, kaç saniye sonra ve hangi hızla
+  geri geldiği ve internetin ne zaman döndüğü yazılır. Bu tür kopma servis sağlayıcıdan değil, kablo
+  / switch / kart / modem portu tarafındandır. Bağlantı ayaktayken modem yanıt vermiyorsa
+  `modeme ulaşılamadı`, modem yanıt verip internet yoksa `internet yok`.
+- **Uygulama kapalıyken olanlar:** açılışta Windows olay günlüğünden
+  (`Microsoft-Windows-NetworkProfile/Operational`, olay 10001 / 10000) kablolu ağın kopup yeniden
+  bağlandığı anlar kesinti kaydına eklenir (ilk açılışta 14 gün geriye). 15 dakikadan uzun aralar
+  (kapanma, uyku) sayılmaz.
+- Kayıtlar Linux sürümüyle aynı biçimde `kayit/kesintiler.log` ve `kayit/durum.log`'a yazılır
+  (bağlantı sütununda `Windows · …`). Ayarlar: `%APPDATA%\netmon-tray\config.json`.
+- Linux'taki DNS değiştirme, Wi-Fi kanal taraması ve Opera VPN durumu Windows sürümünde yok.

@@ -18,6 +18,17 @@ O klasörde çalışırken onun notlarını da oku.
 Ryzen 7 5800X3D + RTX 4070 Ti SUPER, **ethernet ile bağlı**). Kod ikisinde de çalışmalı;
 ağla ilgili özellikler masaüstünde kablolu bağlantıya göre doğrulanmalı.
 
+**Masaüstü çift açılışlı (12.12.2026):** aynı masaüstünde Windows 11 de var ve ajan bazen
+**Windows tarafında** çalışıyor (PowerShell, `C:\Users\fdi\useful-apps`). Uygulamalar Linux'a özel
+(GTK/AppIndicator, `/proc`, `/sys`, udisks, nmcli): Windows'ta çalışmaz, testleri orada çalıştırma.
+İstisna: `netmon-tray/netmon_win.py` (Ağ Monitörü'nün Windows sürümü, ayrı dosya).
+Kullanıcı **yalnız bu Windows'ta** Steam'den online oyun oynuyor ve FACEIT (çekirdek düzeyi
+anti-cheat) kurulu; diğer bilgisayarlarda (Ubuntu taraflarında ve laptopta) yok. Ağ gecikmesi ve
+performans burada önemli. Burada çalışacak bir şey oyunla etkileşmemeli, sürücü kurmamalı, oyun
+belleğine / sürecine dokunmamalı; ayar önerirken tek seferde tek değişiklik (ölçülebilsin).
+Windows'a uyarlama yapılırsa 22.04 ve 24.04'teki çalışma bozulmamalı (platforma özel kısım ayrı
+tutulmalı). Masaüstü İstanbul'daki evde; ağ geçmişi `netmon-tray/CLAUDE.md` "Masaüstü ağı (İstanbul)".
+
 ## Git: yalnızca `main` (kullanıcının açık talimatı)
 
 - **Ayrı dal açma, pull request açma.** Depoyu yalnızca kullanıcı kullanıyor; tüm işler

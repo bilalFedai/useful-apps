@@ -11,10 +11,61 @@ Kök `CLAUDE.md`'deki kurallar geçerli (Türkçe, yalnızca `main`).
   (`/usr/lib/sysctl.d/50-default.conf` yok). Soket `PermissionError` veriyordu. Çözüm:
   `/etc/sysctl.d/60-netmon-ping.conf` → `net.ipv4.ping_group_range = 0 2147483647`. Yeni bir makinede
   önce bunu kontrol et.
-- **Bağlantı 100 Mbit/s, abonelik 1000 Mbit/s.** `ethtool enp42s0`: kart 10/100/1000/2500 teklif
-  ediyor, karşı taraf (modem) yalnızca 10/100 teklif ediyor. İndirme testi ~78 Mbit/s çıktı.
-  Hatalı paket yok. Neden kablo (2 çiftli ya da hasarlı) ya da modemin LAN portu olabilir.
-  Kullanıcıya kabloyu ve portu değiştirerek denemesi söylendi; sonucu buraya yaz.
+- **Bağlantı 100 Mbit/s idi.** `ethtool enp42s0`: kart 10/100/1000/2500 teklif ediyordu, karşı
+  taraf yalnızca 10/100. İndirme testi ~78 Mbit/s. Sonradan anlaşıldı (12.12.2026): abonelik o
+  zaman 100 Mbit/s'ti ve araya takılı eski TP-Link switch 10/100'dü; karşı taraf o switch'ti.
+
+## Masaüstü ağı (İstanbul) — 12.12.2026
+
+- Servis sağlayıcı Superonline (100 Mbit/s) → **TürkNet (1000 Mbit/s)**. Eski 10/100 TP-Link switch
+  yeni hızı taşımadığı için **TP-Link TL-SG105** (5 port, gigabit, yönetilemez) alındı.
+  Bağlantı artık 1 Gbps (Windows'ta okundu).
+- **Sorun: switch takılıyken ara ara kopma; kablo doğrudan modemdeyken olmuyor** (kullanıcının
+  gözlemi). Windows tarafında kanıt: `Microsoft-Windows-NetworkProfile/Operational` olay 10001
+  (ağ koptu) / 10000 (bağlandı), ağ adı "Ağ" = `Ethernet 2`. 12.12'de 09:59–10:00 arası 3 kez,
+  13:01–13:07 arası 5 kez (her biri ~7–20 sn); 10.12 ve 11.12'de de birer ikişer. Her kopmada
+  Windows Wi-Fi'ye geçmeye çalışıyor (WLAN-AutoConfig 8000/8002). Realtek sürücüsü Windows'ta
+  bağlantı düşmesini ayrıca günlüğe yazmıyor (`Realtek` günlüğü ses kartınınki).
+- **Baş şüpheli: Enerji Tasarruflu Ethernet (EEE, 802.3az).** RTL8125 + EEE destekli switch
+  (TL-SG105 destekler) ikilisinde bağlantının ara ara düşmesi bilinen bir sorun. Windows'ta
+  sürücü ayarları: `*EEE` açık, `EnableGreenEthernet` açık, `GigaLite` açık, `PowerSavingMode`
+  açık, `AdvancedEEE` kapalı. Önerilen deneme: bunları kapatmak (Windows'ta yönetici:
+  `Set-NetAdapterAdvancedProperty -Name 'Ethernet 2' -RegistryKeyword '*EEE' -RegistryValue 0`;
+  Ubuntu'da `sudo ethtool --set-eee enp42s0 eee off`), sonra kopmaları saymak. Olmazsa kablo /
+  switch portu / switch'in adaptörü değiştirilerek A/B denemesi. Sonucu buraya yaz.
+- **12.12.2026 13:23'te kullanıcı EEE, Yeşil Ethernet, Gigabit Lite ve Power Saving Mode'u
+  Windows'ta kapattı** (doğrulandı: hepsi "Devre Dışı"). 13:22:55, 13:23:03, 13:23:11 kopmaları bu
+  ayar değişikliğinden (kart yeniden başladı): sayma. Önce/sonra karşılaştırmasını bu saatten yap.
+  Ubuntu tarafında EEE hâlâ açık (yapılmadı).
+- Masaüstünün **Windows tarafında** Steam'de online oyun ve FACEIT (çekirdek düzeyi anti-cheat)
+  var (kök `CLAUDE.md`); gecikme ve kararlılık bu yüzden önemli.
+
+## Windows sürümü: `netmon_win.py` (12.12.2026)
+
+Linux dosyasına dokunmadan ayrı dosya (kullanıcı: eski uygulamalar 22.04 / 24.04'te çalışmaya devam
+etmeli). Yalnız ctypes: `IcmpSendEcho` (ping, yetkisiz), `GetBestRoute` (ağ geçidi), `GetIfEntry2` /
+`GetIfTable2` (bağlantı durumu, hız, hata sayaçları; `MIB_IF_ROW2` 1352 bayt, `assert` var),
+`GetNetworkParams` (DNS), `Shell_NotifyIconW` + `TrackPopupMenu` (tepsi), simge piksel piksel çizilir
+(`render_icon`, 16 px'te 8 sütun). Linux sürümüyle ortak yardımcılar (summarize, Series, kayıt
+biçimi) kopyalandı: biçimi değiştirirsen ikisinde birden değiştir.
+- `Monitor` arayüzden bağımsız: `--konsol N` tepsisiz çalıştırır. Test için `NETMON_KAYIT_DIR` /
+  `NETMON_AYAR_DIR` ile kayıt ve ayarı geçici klasöre yönlendir (gerçek `kayit/`'e test verisi yazma).
+- `LinkWatch`: fiziksel ethernet kartları (`HardwareInterface`, süzgeç değil, tür 6) 0,5 sn'de bir;
+  düşüş → `ETH_KIND` kesintisi hemen başlar (ping'i beklemez), bağlantı geri gelip internet dönünce
+  biter. Ethernet kopuk ama internet 30 sn başka yoldan sürüyorsa kapanır ("Wi-Fi?").
+- Uyku: Windows'ta `monotonic` uykuda da ilerleyebiliyor; bunun yerine iki ölçüm arası
+  `SLEEP_GAP` (15 sn) aşılırsa uyanılmış sayılır.
+- Açılışta olay günlüğü (`windows_history`, PowerShell → JSON, UTF-8): NetworkProfile 10001 → aynı
+  ağ GUID'li ilk 10000 çifti. Kablolu ağın GUID'i `Get-NetConnectionProfile` (ethernet takma adı →
+  ağ adı "Ağ") ile öğrenilip ayarda `eth_networks`'te tutulur (HKLM NetworkList kullanıcıya kapalı).
+  `winlog_until`: sonraki açılış oradan devam eder. Realtek sürücüsü Windows'ta bağlantı düşüşünü
+  ayrıca günlüğe yazmıyor (`Realtek` günlüğü ses kartınınki).
+- Test edildi (12.12.2026, bu makine, Win 11, %100 ölçek): konsol kipi gerçek ölçüm (internet ~3 ms,
+  modem ~0,7 ms, 1000 Mbit/s), olay günlüğünden 15 kopma; kesinti mantığı sahte olaylarla 7 senaryo
+  (kablo kopması, internet yok, modeme ulaşılamadı, tek kayıp, Wi-Fi devralması, uyku, eşleştirme);
+  tepsi simgesi eklendi, menü (33 öğe) kuruldu. **Test edilmedi:** gerçek kablo çıkarma (canlı
+  `LinkWatch` düşüşü), Wi-Fi'deyken çalışma, yüksek DPI, Explorer yeniden başlayınca simgenin
+  geri gelmesi.
 
 ## Önemli: masaüstü bilgisayar ETHERNET ile bağlı
 
