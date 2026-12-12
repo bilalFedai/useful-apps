@@ -26,6 +26,10 @@ Kullanıcı **yalnız bu Windows'ta** Steam'den online oyun oynuyor ve FACEIT (�
 anti-cheat) kurulu; diğer bilgisayarlarda (Ubuntu taraflarında ve laptopta) yok. Ağ gecikmesi ve
 performans burada önemli. Burada çalışacak bir şey oyunla etkileşmemeli, sürücü kurmamalı, oyun
 belleğine / sürecine dokunmamalı; ayar önerirken tek seferde tek değişiklik (ölçülebilsin).
+Windows'ta Hızlı Başlatma 12.12.2026'da kapatıldı (`HiberbootEnabled = 0`; çift açılışta diskler,
+özellikle ortak D: FAT32, Ubuntu'dan yazılırken bozulmasın). Büyük Windows güncellemesinden sonra
+yeniden açılmış mı bak. Performans taraması (12.12): güç planı AMD High Performance, bellek 3600
+(XMP açık), ekran 144 Hz, OneDrive kapalı; sorun yok.
 Windows'a uyarlama yapılırsa 22.04 ve 24.04'teki çalışma bozulmamalı (platforma özel kısım ayrı
 tutulmalı). Masaüstü İstanbul'daki evde; ağ geçmişi `netmon-tray/CLAUDE.md` "Masaüstü ağı (İstanbul)".
 

@@ -44,6 +44,9 @@ Kök `CLAUDE.md`'deki kurallar geçerli (Türkçe, yalnızca `main`).
   Windows'ta kapattı** (doğrulandı: hepsi "Devre Dışı"). 13:22:55, 13:23:03, 13:23:11 kopmaları bu
   ayar değişikliğinden (kart yeniden başladı): sayma. Önce/sonra karşılaştırmasını bu saatten yap.
   Ubuntu tarafında EEE hâlâ açık (yapılmadı).
+- **Sırada (EEE sonucu gelince):** Windows'ta ağ kartının "güç tasarrufu için bilgisayar bu aygıtı
+  kapatabilir" ayarı açık (`MSPower_DeviceEnable` Enable=True). Ölçüm karışmasın diye
+  değiştirilmedi; EEE'nin etkisi netleşince kapatılması önerilecek.
 - Masaüstünün **Windows tarafında** Steam'de online oyun ve FACEIT (çekirdek düzeyi anti-cheat)
   var (kök `CLAUDE.md`); gecikme ve kararlılık bu yüzden önemli.
 
