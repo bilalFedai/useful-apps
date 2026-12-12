@@ -29,6 +29,32 @@ belleğine / sürecine dokunmamalı; ayar önerirken tek seferde tek değişikli
 Windows'a uyarlama yapılırsa 22.04 ve 24.04'teki çalışma bozulmamalı (platforma özel kısım ayrı
 tutulmalı). Masaüstü İstanbul'daki evde; ağ geçmişi `netmon-tray/CLAUDE.md` "Masaüstü ağı (İstanbul)".
 
+## Çok yerden çalışma: üç kopya, ayrı ajanlar (kullanıcı, 12.12.2026)
+
+Depo üç ayrı yerde, her birinde ayrı ajan oturumlarıyla değiştiriliyor: **laptop Ubuntu 22.04**,
+**masaüstü Ubuntu 24.04** ve **masaüstü Windows 11** (`C:\Users\fdi\useful-apps`). Her yerin kendi
+klonu var; değişiklikler birbirine yalnızca GitHub'daki `main` üzerinden geçer.
+
+- **İşe başlarken:** `git fetch` + `git status -sb`. Geride kalınmışsa ve çalışma ağacı temizse
+  `git pull --ff-only`. Ağaçta başka bir oturumdan kalma değişiklik varsa üzerine yazma, sor.
+  Kullanıcı "şu özellik yok" derse önce bu kopyanın geride olup olmadığına bak.
+- **Bitirince:** commit / push yine kullanıcı isteyince; ama pushlanmamış commit diğer
+  bilgisayarlarda görünmez, iş bitince bunu kullanıcıya hatırlat.
+- **Kim neyi test edebilir:** Windows'taki ajan yalnız `netmon-tray/netmon_win.py`'yi çalıştırıp
+  deneyebilir; Linux dosyalarını orada değiştirirsen test edilemez, commit mesajına ve notlara
+  "Windows'tan, test edilmedi" yaz. Ubuntu'daki ajan da `netmon_win.py`'yi deneyemez.
+  `netmon_tray.py` ile `netmon_win.py` kayıt biçimini (ve kopyalanmış yardımcıları) paylaşır:
+  birini değiştiren diğerini de düzeltmeli.
+- **Kayıtlar her kopyada ayrı:** `netmon-tray/kayit/` git'e girmez. Windows'ta "kayda bak"
+  Windows'un kaydını, Ubuntu'da Ubuntu'nunkini okur; ikisi aynı ağı (masaüstü) farklı zamanlarda
+  ölçer, karşılaştırırken bunu belirt.
+- **Notlara yeri yaz:** makineye özgü bir şey öğrenince hangi makine / sistem olduğunu belirt
+  (ör. "masaüstü Windows", "laptop 22.04").
+- **Windows ortamı:** Python 3.12 Microsoft Store sürümü (`python`, `pythonw`; tepsideki süreç
+  `pythonw3.12.exe` görünür), kabuk PowerShell 5.1 + Git Bash. Bu klonda git kimliği tanımlı değil:
+  commit için `git -c user.name="$(git log -1 --format=%an)" -c user.email="$(git log -1 --format=%ae)" commit …`
+  (kalıcı ayar yazma). Depoda dosyalar LF; Windows'ta yazılan yeni dosyalar da LF kalmalı.
+
 ## Git: yalnızca `main` (kullanıcının açık talimatı)
 
 - **Ayrı dal açma, pull request açma.** Depoyu yalnızca kullanıcı kullanıyor; tüm işler
