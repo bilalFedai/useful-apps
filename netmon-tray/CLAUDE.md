@@ -33,6 +33,13 @@ Kök `CLAUDE.md`'deki kurallar geçerli (Türkçe, yalnızca `main`).
   `Set-NetAdapterAdvancedProperty -Name 'Ethernet 2' -RegistryKeyword '*EEE' -RegistryValue 0`;
   Ubuntu'da `sudo ethtool --set-eee enp42s0 eee off`), sonra kopmaları saymak. Olmazsa kablo /
   switch portu / switch'in adaptörü değiştirilerek A/B denemesi. Sonucu buraya yaz.
+- **Zaman çizelgesi (Windows olay günlüğü + kullanıcı):** Windows 31.05–28.11 Wi-Fi "Ceng_5G"
+  ile bağlıydı (1596 sa açık, 4 kopma). Kablolu ağ ("Ağ") ilk 28.11 17:24 (TürkNet'e geçiş).
+  05.12 Ubuntu'da hâlâ eski 10/100 switch (100 Mbit/s). **TL-SG105 ~08.12'de takıldı** (kullanıcı).
+  Kablo 28.11–07.12: 5,4 sa açık, 0 kopma; 08.12–12.12 13:23: 8,9 sa açık, 12 kopma (10 saatte
+  13,5), süreler 4–34 sn, ortanca 10 sn → kopmalar yeni switch'le başladı. Windows o günlerde az
+  açıktı (diğer günler Ubuntu), karşılaştırma kısa süreye dayanıyor. Hız testi 12.12: 988,8 /
+  998,0 Mbps, ping 4 ms, titreşim 1 ms; hatalı paket 0.
 - **12.12.2026 13:23'te kullanıcı EEE, Yeşil Ethernet, Gigabit Lite ve Power Saving Mode'u
   Windows'ta kapattı** (doğrulandı: hepsi "Devre Dışı"). 13:22:55, 13:23:03, 13:23:11 kopmaları bu
   ayar değişikliğinden (kart yeniden başladı): sayma. Önce/sonra karşılaştırmasını bu saatten yap.
