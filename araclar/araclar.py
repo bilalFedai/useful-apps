@@ -447,7 +447,25 @@ class IsTakipTab(Tab):
         self.panel.shutdown()
 
 
-TABS = [SistemTab, AgTab, VpnTab, KurtarmaTab, UsbTab, IsTakipTab]
+class FotoTab(Tab):
+    title = "iPhone Fotoğrafları"
+    icon = "phone"
+
+    def __init__(self):
+        super().__init__()
+        self.set_border_width(0)
+        mod = load_module("iphone_foto", os.path.join(ROOT, "iphone-foto", "iphone_foto.py"))
+        self.panel = mod.FotoPaneli()
+        self.pack_start(self.panel, True, True, 0)
+
+    def refresh(self):
+        self.panel.refresh()
+
+    def shutdown(self):
+        self.panel.shutdown()
+
+
+TABS = [SistemTab, AgTab, VpnTab, KurtarmaTab, UsbTab, FotoTab, IsTakipTab]
 
 
 def set_app_icon(win, app_id, svg):
@@ -503,7 +521,7 @@ class AraclarPenceresi(Gtk.ApplicationWindow):
 
     def _on_close(self, *_):
         for t in self.tabs:
-            if isinstance(t, (KurtarmaTab, UsbTab)) and not t.panel.confirm_close():
+            if isinstance(t, (KurtarmaTab, UsbTab, FotoTab)) and not t.panel.confirm_close():
                 self.stack.set_visible_child(t)
                 return True
         for t in self.tabs:

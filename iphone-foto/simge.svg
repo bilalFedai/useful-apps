@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- telefon -->
+  <rect x="14" y="8" width="56" height="104" rx="12" fill="#2b2f36"/>
+  <rect x="19" y="18" width="46" height="82" rx="4" fill="#4a90d9"/>
+  <circle cx="32" cy="38" r="7" fill="#ffd34d"/>
+  <path d="M19 86l16-20 10 12 8-9 12 14v11a4 4 0 0 1-4 4H23a4 4 0 0 1-4-4z" fill="#2e7d32"/>
+  <!-- albüm klasörü + ok -->
+  <path d="M62 62h20l6 7h28a5 5 0 0 1 5 5v38a5 5 0 0 1-5 5H62a5 5 0 0 1-5-5V67a5 5 0 0 1 5-5z" fill="#f0b429" stroke="#ffffff" stroke-width="3"/>
+  <path d="M89 78v22M80 92l9 9 9-9" fill="none" stroke="#ffffff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
